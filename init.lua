@@ -612,6 +612,45 @@ do
     return src, name, outdir .. "/" .. key .. ".html", outdir .. "/" .. key .. ".stamp.js"
   end
 
+  local function indent_comments(lines)
+    local fence
+    local i = 1
+    while i <= #lines do
+      local line = lines[i]
+      local run = line:match("^%s*(```+)[^`]*$") or line:match("^%s*(~~~+)")
+      local indent = line:match("^(%s*)<!%-%-")
+      if fence then
+        if run and run:sub(1, #fence) == fence and line:match("^%s*[`~]+%s*$") then
+          fence = nil
+        end
+      elseif run then
+        fence = run
+      elseif indent and not line:find("-->", 1, true) then
+        local close = i + 1
+        while close <= #lines and not lines[close]:find("-->", 1, true) do
+          close = close + 1
+        end
+        if close <= #lines then
+          local min = #indent
+          for k = i + 1, close do
+            if lines[k]:match("%S") then
+              min = math.min(min, #lines[k]:match("^%s*"))
+            end
+          end
+          local pad = indent:sub(1, #indent - min)
+          for k = i + 1, close do
+            if lines[k]:match("%S") then
+              lines[k] = pad .. lines[k]
+            end
+          end
+          i = close
+        end
+      end
+      i = i + 1
+    end
+    return lines
+  end
+
   local function pandoc(bufnr, html, variables, on_done)
     local src, name = paths(bufnr)
     local cmd = {
@@ -631,7 +670,8 @@ do
       table.insert(cmd, v)
     end
     vim.fn.mkdir(outdir, "p")
-    vim.system(cmd, { stdin = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), text = true }, function(res)
+    local lines = indent_comments(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+    vim.system(cmd, { stdin = lines, text = true }, function(res)
       vim.schedule(function()
         if res.code ~= 0 then
           vim.notify("mdpreview: " .. res.stderr, vim.log.levels.ERROR)
@@ -684,6 +724,7 @@ do
         "--headless=new",
         "--disable-gpu",
         "--no-pdf-header-footer",
+        "--generate-pdf-document-outline",
         "--virtual-time-budget=6000",
         "--print-to-pdf=" .. pdf,
         "file://" .. print_html,
@@ -818,6 +859,57 @@ local function md_insert_pv_reply(lnum)
   vim.cmd("startinsert!")
 end
 
+local function md_link_fragment()
+  local node = vim.treesitter.get_node({ lang = "markdown", ignore_injections = false })
+  while node and node:type() ~= "inline_link" do
+    node = node:parent()
+  end
+  for _, child in ipairs(node and node:named_children() or {}) do
+    if child:type() == "link_destination" then
+      return vim.treesitter.get_node_text(child, 0):match("^#(.+)")
+    end
+  end
+end
+
+local function md_heading_row(root, fragment)
+  local query = vim.treesitter.query.parse(
+    "markdown",
+    "(atx_heading heading_content: (_) @text) (setext_heading heading_content: (_) @text)"
+  )
+  local used = {}
+  for _, node in query:iter_captures(root, 0) do
+    local text = vim.fn.tolower(vim.trim(vim.treesitter.get_node_text(node, 0)))
+    local slug = vim.fn.substitute(text, "[^[:lower:][:digit:]_ -]", "", "g"):gsub(" ", "-")
+    local anchor, n = slug, 0
+    while used[anchor] do
+      n = n + 1
+      anchor = slug .. "-" .. n
+    end
+    used[anchor] = true
+    if anchor == fragment then
+      return (node:start())
+    end
+  end
+end
+
+local gx_default = vim.fn.maparg("gx", "n", false, true).callback
+
+local function md_gx()
+  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local root = vim.treesitter.get_parser(0, "markdown"):parse({ row, row + 1 })[1]:root()
+  local fragment = md_link_fragment()
+  if not fragment then
+    return gx_default()
+  end
+  local target = md_heading_row(root, fragment)
+  if not target then
+    vim.notify("No heading for #" .. fragment, vim.log.levels.WARN)
+    return
+  end
+  vim.cmd("normal! m'")
+  vim.api.nvim_win_set_cursor(0, { target + 1, 0 })
+end
+
 require("review_notes").setup()
 
 vim.api.nvim_create_autocmd("FileType", {
@@ -848,6 +940,8 @@ vim.api.nvim_create_autocmd("FileType", {
     vim.keymap.set("n", "<leader>r", function()
       md_insert_pv_reply(vim.fn.line("."))
     end, { buffer = true, desc = "Reply to the review note under the cursor" })
+
+    vim.keymap.set("n", "gx", md_gx, { buffer = true, desc = "Follow a heading link or open with the system handler" })
 
   end,
 })

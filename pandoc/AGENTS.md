@@ -24,10 +24,12 @@ file current when you change a rule it describes.
    `<same>.print.html` with `theme=light` and no stamp variables (so no
    poller), then runs the first Chrome-based browser found in `/Applications`
    with `--headless=new --disable-gpu --no-pdf-header-footer
-   --virtual-time-budget=6000 --print-to-pdf=<pdf> file://<print html>`,
+   --generate-pdf-document-outline --virtual-time-budget=6000
+   --print-to-pdf=<pdf> file://<print html>`,
    and opens the PDF with `vim.ui.open`. The default output is
    `~/Downloads/<name>.pdf`.
-2. `pv.lua` runs as three filter passes, in order: `Meta` (captures `srcdir`),
+2. `pv.lua` builds contents and separates the title in a final document pass.
+   Before that it runs three filter passes, in order: `Meta` (captures `srcdir`),
    the element pass (`RawBlock`, `RawInline`, `CodeBlock`, `Image`, `Link`),
    then `Blocks` (`annotate`). The split is required: `annotate` must see the
    `Div.pv` elements the element pass produced. Both passes traverse
@@ -92,8 +94,13 @@ On screen, prose uses about 90% of 900px and 1080px portrait windows, with a
 scales with the viewport
 (`html { font-size: clamp(1rem, 0.75rem + 0.45vw, 1.375rem) }`).
 
+At 1200px and wider, the fixed 16rem contents panel occupies the left side;
+the prose is centered in the remaining space. Below that width, a fixed
+button opens the contents without changing the prose geometry. Mermaid
+bleed must stop before the panel.
+
 Keep these layout variables inside `@media screen`. Print defines its own
-58ch measure and zero gutter. Do not restore a fixed character-count cap on
+5.9in measure and zero gutter. Do not restore a fixed character-count cap on
 screen: Petro wants wider prose in portrait windows.
 
 The `ch` unit is the width of the digit zero, which is wider than the average
@@ -315,11 +322,11 @@ Decisions in it:
   The browser's print dialog on a dark tab prints dark diagrams; documented,
   not fixed. A `beforeprint` re-render was rejected because Mermaid renders
   asynchronously and Chrome takes the print snapshot before it finishes.
-- Letter, 11pt, `--measure: 58ch` (about 80 characters at that size, which
-  is 5.3in centered on an 8.5in page, close to the LaTeX article defaults),
-  `line-height: 1.45`. Page numbers come from an `@bottom-center` margin
-  box, which Chrome supports from 131. The font stack there is literal
-  because margin boxes do not reliably see custom properties.
+- Letter, 10pt, `--measure: 5.9in`, `line-height: 1.45`. The physical
+  measure preserves the earlier column position while reducing type.
+  Page numbers come from an `@bottom-center` margin box, which Chrome
+  supports from 131. The font stack there is literal because margin boxes
+  do not reliably see custom properties.
 - `print-color-adjust: exact` on everything so note callouts, code panels,
   and zebra rows keep their backgrounds whatever the print setting.
 - Threads are force-expanded (`div.pv.collapsed > div.pv { display: block }`)
@@ -343,6 +350,53 @@ Decisions in it:
   `expand()`: Petro's `wildignore` contains `*.pdf`, and `expand()` honors
   it, returning an empty string for any `.pdf` path. That produced
   `--print-to-pdf=/private/tmp/` on the first try.
+
+### Contents and PDF bookmarks
+
+The filter generates the contents from top-level document headings, normally
+through h3, excluding the leading title and headings inside review notes,
+lists and block quotes. Documents starting below h3 use their two shallowest
+levels. Existing heading identifiers remain on the heading itself, including
+annotated headings: an identifier on a `display: contents` wrapper has no
+PDF destination. Note-body headings have no identifier to avoid collisions.
+The filter reserves the metadata keys `contents` and `lead`.
+
+The screen list marks the current section and keeps it visible. Its narrow
+window control supports keyboard use, Escape, and outside clicks. Open state
+uses session storage and survives the reload-on-save protocol.
+
+In print, the same list follows the title. Chrome exposes paginated root
+rectangles to the print media listener; the script uses those to assign final
+page numbers. Reserve space for numbers before pagination. Adding numbers
+must not change layout: Chrome can otherwise omit the last page. The script
+drops numbers if geometry is unavailable or pagination does not settle.
+Firefox and single-page documents therefore print links without numbers.
+Do not estimate missing numbers or replace this fallback with guessed values.
+
+The headless Chrome outline flag supplies PDF bookmarks at all heading
+levels. The outline includes the title and headings inside lists and block
+quotes, so it is broader than the printed contents. Browser print dialogs
+do not write the outline. Inline note text and footnote marks in a heading
+also appear in its bookmark title.
+
+Three details prevent Chrome 157 outline defects:
+
+- Print `main` clips vertical overflow. Without this, some headings at the
+  start of a page produce doubled bookmark titles. Clipping headings
+  themselves cuts link underlines and inline notes; do not use that instead.
+- Print headings preserve whitespace. A script collapses source whitespace
+  first and moves spaces after hard breaks before those breaks. Otherwise
+  wrapped bookmark titles join words, or pandoc's source wrapping becomes
+  visible line breaks. The script also runs on screen.
+- The printed contents heading and note-body headings have `role="none"`.
+  They must not become outline items or parents of document sections.
+  This also removes the heading role from note headings for screen readers.
+
+After changing pagination or upgrading Chrome, check the actual PDF outline,
+link destinations, contents numbers, and final document text. Include wrapped
+headings, headings at page starts, and a contents list longer than one page.
+The local verification tools and installation results are under
+`.local/plans/artifacts/mdpreview-toc/`; they are not part of a fresh clone.
 
 ### pandoc template gotchas
 

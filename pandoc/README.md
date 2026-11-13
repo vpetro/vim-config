@@ -32,14 +32,34 @@ the fonts are the ones installed on the machine.
   so it needs a Chrome-based browser installed (Chrome, Chromium, Brave, or
   Edge in `/Applications`).
 
+## Contents
+
+The HTML preview has a fixed contents panel on the left in windows at least
+1200px wide. In smaller windows, the fixed `Contents` button opens the list.
+Click an entry to jump to its heading; the current section is marked as you
+scroll. Escape closes the list. Its open state survives reloads on save.
+
+The list normally includes headings through level three. The document title,
+review-note headings, and headings inside lists or block quotes are excluded.
+Documents without section headings have no contents panel.
+
+`:MarkdownPdf` includes a printed table of contents and PDF bookmarks for the
+sidebar in Skim or Preview. Bookmarks include all heading levels, with the
+document title as the top entry when present. Browser print dialogs do not
+produce these bookmarks; use `:MarkdownPdf` for them.
+
 ## Printing
 
 The page has a print stylesheet, used both by `:MarkdownPdf` and by the
 browser's own print dialog:
 
-- Letter paper, 11pt body, the same 58-character measure centered on the
-  page, page numbers at the bottom. Always the light palette, whatever the
-  tab's theme.
+- Letter paper, 10pt body, a 5.9in text column centered on the page, and
+  page numbers at the bottom. Headings and other text scale with the body.
+  Always the light palette, whatever the tab's theme.
+- The table of contents follows the title and links to the sections.
+  Chrome adds final page numbers for multipage documents, including the
+  contents pages in its count. Firefox printing and single-page documents
+  show the links without numbers.
 - Every thread is expanded and the reply toggles are gone. Notes hidden with
   `h` stay hidden, so that is the way to print the document without its
   review.
@@ -128,7 +148,9 @@ On screen, body text uses the available window width with adaptive side
 gutters, centered up to a 1152px maximum. The prose column uses about 90% of
 900px and 1080px portrait windows. The type still grows with the viewport:
 16px in a small window, about 20px on a 16" MacBook, 22px on a large
-external display. Print keeps its separate 58ch measure and 11pt type.
+external display. At 1200px and wider, the document uses the space to the
+right of the contents panel, still capped at 1152px. Print uses a separate
+5.9in measure and 10pt type.
 Diagrams may bleed past the column on both sides; code blocks and tables
 stay in the column and scroll sideways when wider. Review notes render in
 the column under their block.
@@ -218,4 +240,7 @@ pandoc 3.x on `PATH` (Lua filters and the `gfm` reader with alerts), Neovim
 `color-mix()`, and CSS masks (Safari 16.4 or newer, or any current Chrome). The
 reload poller loads a local script from a `file://` page, which Chrome and
 Safari both allow. `:MarkdownPdf` needs a Chrome-based browser in
-`/Applications`; page numbers in the PDF need Chrome 131 or newer.
+`/Applications`; footer page numbers need Chrome 131 or newer. Contents
+page numbers and PDF bookmarks were verified with Chrome 157. These depend
+on Chrome's print implementation, so recheck them after a browser upgrade.
+See [new-computer setup](../docs/markdown-preview-setup.md) for restoration.

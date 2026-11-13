@@ -98,9 +98,15 @@ local function note_attrs(node)
   return { class = "pv", ["data-tag"] = node.tag, ["data-who"] = who[node.tag] }
 end
 
+local function note_heading(el)
+  el.identifier = ""
+  el.attributes.role = "none"
+  return el
+end
+
 local function note_div(node)
   local attrs = note_attrs(node)
-  local blocks = pandoc.read(body_of(node), "gfm").blocks
+  local blocks = pandoc.read(body_of(node), "gfm").blocks:walk({ Header = note_heading })
   for _, reply in ipairs(node.replies) do
     blocks:insert(note_div(reply))
   end
@@ -247,13 +253,141 @@ local function annotate(blocks)
     end
     if j > i + 1 then
       local notes = pandoc.Div({ table.unpack(blocks, i + 1, j - 1) }, { class = "notes" })
-      out:insert(pandoc.Div({ block, notes }, { class = "annotated" }))
+      local wrapped = block.t == "Header" and { pandoc.Plain({}), block, notes } or { block, notes }
+      out:insert(pandoc.Div(wrapped, { class = "annotated" }))
     else
       out:insert(block)
     end
     i = j
   end
   return out
+end
+
+local function heading_of(block)
+  if block.t == "Header" then
+    return block
+  end
+  if block.t == "Div" and block.classes:includes("annotated") then
+    for _, child in ipairs(block.content) do
+      if child.t == "Header" then
+        return child
+      end
+    end
+  end
+end
+
+local entry_text = {
+  Span = function(el)
+    if el.classes:includes("pv") then
+      return {}
+    end
+  end,
+  Note = function()
+    return {}
+  end,
+  RawInline = function()
+    return {}
+  end,
+  Link = function(el)
+    return el.content
+  end,
+  Image = function(el)
+    return el.caption
+  end,
+}
+
+local function entries_of(blocks)
+  local entries = pandoc.List()
+  local leading = true
+  for i, block in ipairs(blocks) do
+    local heading = heading_of(block)
+    if heading and heading.identifier ~= "" then
+      local text = heading.content:walk(entry_text)
+      if pandoc.utils.stringify(text):match("%S") then
+        entries:insert({ level = heading.level, id = heading.identifier, text = text, index = leading and i or nil })
+      end
+    end
+    leading = leading and (block.t == "RawBlock" or is_note(block))
+  end
+  return entries
+end
+
+local function is_title(entries)
+  local first = entries[1]
+  if not first or not first.index or first.level ~= 1 then
+    return false
+  end
+  for i = 2, #entries do
+    if entries[i].level == 1 then
+      return false
+    end
+  end
+  return true
+end
+
+local function depth_limit(entries)
+  local seen, levels = {}, {}
+  for _, entry in ipairs(entries) do
+    if not seen[entry.level] then
+      seen[entry.level] = true
+      levels[#levels + 1] = entry.level
+    end
+  end
+  table.sort(levels)
+  return math.max(3, levels[2] or levels[1] or 0)
+end
+
+local function entry_tree(entries)
+  local root = { level = 0, children = {} }
+  local stack = { root }
+  for _, entry in ipairs(entries) do
+    while stack[#stack].level >= entry.level do
+      stack[#stack] = nil
+    end
+    local node = { level = entry.level, entry = entry, children = {} }
+    local parent = stack[#stack]
+    parent.children[#parent.children + 1] = node
+    stack[#stack + 1] = node
+  end
+  return root.children
+end
+
+local function entry_list(nodes)
+  local items = pandoc.List()
+  for _, node in ipairs(nodes) do
+    local link = pandoc.Link({ pandoc.Span(node.entry.text) }, "#" .. node.entry.id)
+    local item = pandoc.List({ pandoc.Plain({ link }) })
+    if #node.children > 0 then
+      item:insert(entry_list(node.children))
+    end
+    items:insert(item)
+  end
+  return pandoc.BulletList(items)
+end
+
+local function contents(doc)
+  local entries = entries_of(doc.blocks)
+  local title
+  if not doc.meta.title and is_title(entries) then
+    title = entries:remove(1)
+  end
+  local limit = depth_limit(entries)
+  entries = entries:filter(function(entry)
+    return entry.level <= limit
+  end)
+  doc.meta.contents = nil
+  doc.meta.lead = nil
+  if #entries > 0 then
+    doc.meta.contents = pandoc.MetaBlocks({ entry_list(entry_tree(entries)) })
+    if title then
+      local lead = pandoc.List()
+      for _ = 1, title.index do
+        lead:insert(doc.blocks:remove(1))
+      end
+      doc.meta.lead = pandoc.MetaBlocks(lead)
+    end
+  end
+  return doc
 end
 
 return {
@@ -276,5 +410,8 @@ return {
     traverse = "topdown",
     Div = skip_note,
     Blocks = annotate,
+  },
+  {
+    Pandoc = contents,
   },
 }
