@@ -7,18 +7,20 @@ and sample document. The render and export commands are in `init.lua`.
 
 ## Install requirements
 
-- Use a Neovim release with `vim.pack`; the complete configuration uses it
-  to install plugins. Verification on the original Mac used Neovim
-  0.13.0-dev. The preview alone needs Neovim 0.10 APIs, but that is not
+- Install Neovim 0.13 nightly (verification used 0.13.0-dev). The complete
+  configuration uses `vim.pack`, and Mentat requires `vim.async` from
+  Neovim 0.13. The preview alone needs Neovim 0.10 APIs, but that is not
   enough for this complete configuration.
 - Install pandoc 3.x on `PATH`. Verification used pandoc 3.13.
 - Install Google Chrome in `/Applications` for `:MarkdownPdf`. Contents
   page numbers and PDF bookmarks were verified with Chrome 157. Other
   supported Chromium browsers may export a PDF, but their bookmark behavior
   has not been verified.
-- Clone [Mentat](https://github.com/vpetro/mentat) to `~/code/petro/mentat`
-  and follow its setup instructions. This configuration requires it before
-  registering the Markdown preview commands; a missing clone stops startup.
+- Clone the `overhaul` branch of [Mentat](https://github.com/vpetro/mentat)
+  to `~/code/petro/mentat` and follow that branch's setup instructions.
+  Its default `main` branch does not contain the current implementation.
+  This configuration requires Mentat before registering the Markdown
+  preview commands; a missing clone stops startup.
 - Allow network access for the first plugin installation and install the
   compiler/build prerequisites required by those plugins. Once installed,
   the Markdown preview itself works offline.
