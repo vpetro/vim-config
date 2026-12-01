@@ -4,6 +4,7 @@ import html
 import json
 import os
 import secrets
+import stat
 import subprocess
 import sys
 from http import HTTPStatus
@@ -26,6 +27,7 @@ IMAGES = {
     ".webp": "image/webp",
 }
 TEXT = "text/plain; charset=utf-8"
+NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 INERT = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 PAGE = (
     "default-src 'none'; script-src 'nonce-{nonce}'; "
@@ -36,16 +38,6 @@ PAGE = (
 
 def plain(name):
     return name != "" and not name.startswith(".") and "/" not in name and "\0" not in name
-
-
-def visible(root, real):
-    rel = os.path.relpath(real, root)
-    return rel == "." or not any(part.startswith(".") for part in rel.split(os.sep))
-
-
-def stamp(path):
-    st = os.stat(path)
-    return f"{st.st_mtime_ns}-{st.st_size}"
 
 
 def links(mounts):
@@ -93,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
             "--template", os.path.join(ASSETS, "preview.html"),
             "--lua-filter", os.path.join(ASSETS, "pv.lua"),
             "--metadata", "pagetitle=" + title,
-            "--metadata", "mounts=" + self.server.links,
+            "--variable", "mounts=" + self.server.links,
             "--variable", "mermaid=/-/mermaid.min.js",
             "--variable", "nonce=" + nonce,
         ]
@@ -117,23 +109,38 @@ class Handler(BaseHTTPRequestHandler):
     def locate(self, names):
         mount = self.server.mounts.get(names[0])
         if mount is None or not all(map(plain, names)):
-            return None, None
+            return None
         root = os.path.realpath(mount[1])
         real = os.path.realpath(os.path.join(root, *names[1:]))
-        if not visible(root, real) or not os.path.exists(real):
-            return None, None
-        return root, real
+        parts = [] if real == root else os.path.relpath(real, root).split(os.sep)
+        if not all(map(plain, parts)):
+            return None
+        try:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            for part in parts:
+                parent = fd
+                try:
+                    fd = os.open(part, NOFOLLOW, dir_fd=parent)
+                finally:
+                    os.close(parent)
+        except OSError:
+            return None
+        return fd
 
-    def directory(self, names, root, target):
+    def directory(self, names, fd):
         dirs, files = [], []
-        for entry in os.scandir(target):
-            real = os.path.realpath(entry.path)
-            if entry.name.startswith(".") or not visible(root, real):
+        for name in os.listdir(fd):
+            child = self.locate(names + [name])
+            if child is None:
                 continue
-            if os.path.isdir(real):
-                dirs.append(entry.name + "/")
-            elif os.path.isfile(real) and entry.name.lower().endswith(MARKDOWN):
-                files.append(entry.name)
+            try:
+                mode = os.fstat(child).st_mode
+            finally:
+                os.close(child)
+            if stat.S_ISDIR(mode):
+                dirs.append(name + "/")
+            elif stat.S_ISREG(mode) and name.lower().endswith(MARKDOWN):
+                files.append(name)
         items = [("Parent directory", "../")]
         for name in sorted(dirs, key=str.lower) + sorted(files, key=str.lower):
             items.append((name, "./" + quote(name)))
@@ -155,33 +162,37 @@ class Handler(BaseHTTPRequestHandler):
         stamped = names[:2] == ["-", "stamp"]
         if stamped:
             names = names[2:]
-        root, target = self.locate(names) if names else (None, None)
-        if target is None or stamped and not os.path.isfile(target):
+        fd = self.locate(names) if names else None
+        if fd is None:
             return self.fail(HTTPStatus.NOT_FOUND, "Not found")
-        if stamped:
-            return self.reply(
-                HTTPStatus.OK, "text/javascript", 'window.__mdvStamp = "{}";\n'.format(stamp(target)).encode()
-            )
-        if os.path.isdir(target):
-            if not path.endswith("/"):
-                self.send_response(HTTPStatus.MOVED_PERMANENTLY)
-                self.send_header("Location", path + "/")
-                self.send_header("Content-Length", "0")
-                return self.end_headers()
-            return self.directory(names, root, target)
-        if not os.path.isfile(target) or path.endswith("/"):
-            return self.fail(HTTPStatus.NOT_FOUND, "Not found")
-        mark = stamp(target)
-        with open(target, "rb") as f:
-            body = f.read()
-        if target.lower().endswith(MARKDOWN):
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode) and not stamped:
+                if not path.endswith("/"):
+                    self.send_response(HTTPStatus.MOVED_PERMANENTLY)
+                    self.send_header("Location", path + "/")
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
+                return self.directory(names, fd)
+            if not stat.S_ISREG(st.st_mode) or path.endswith("/"):
+                return self.fail(HTTPStatus.NOT_FOUND, "Not found")
+            mark = "{}-{}".format(st.st_mtime_ns, st.st_size)
+            if stamped:
+                return self.reply(
+                    HTTPStatus.OK, "text/javascript", 'window.__mdvStamp = "{}";\n'.format(mark).encode()
+                )
+            with open(fd, "rb", closefd=False) as f:
+                body = f.read()
+        finally:
+            os.close(fd)
+        if names[-1].lower().endswith(MARKDOWN):
             return self.page(
                 body,
                 os.path.join(ASSETS, "reader.lua"),
                 names[-1],
                 ["stamp=" + mark, "stampfile=/-/stamp/" + quote("/".join(names))],
             )
-        self.reply(HTTPStatus.OK, IMAGES.get(os.path.splitext(target)[1].lower(), TEXT), body)
+        self.reply(HTTPStatus.OK, IMAGES.get(os.path.splitext(names[-1])[1].lower(), TEXT), body)
 
     def do_GET(self):
         if self.headers.get("Host") not in self.server.hosts:

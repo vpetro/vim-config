@@ -1,5 +1,6 @@
 local srcdir
-local mounts
+local served = PANDOC_WRITER_OPTIONS.variables.mounts
+local mounts = served and pandoc.json.decode(tostring(served))
 local who = {}
 local who_count = 0
 
@@ -429,9 +430,7 @@ end
 return {
   {
     Meta = function(m)
-      if m.mounts then
-        mounts = pandoc.json.decode(pandoc.utils.stringify(m.mounts))
-      elseif m.srcdir then
+      if m.srcdir then
         srcdir = pandoc.utils.stringify(m.srcdir)
       end
     end,

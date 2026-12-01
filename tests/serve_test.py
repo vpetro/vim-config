@@ -2,6 +2,7 @@ import http.client
 import importlib.util
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,6 +18,7 @@ DOC = """---
 title: "Fixture <script>window.pwned = 1</script>"
 theme: 'x"; window.pwned = 2; //'
 stampfile: https://example.invalid/x
+mounts: field-notes
 ---
 
 See [relative](sub/other.md), [absolute]({notes}/sub/other.md) and
@@ -54,6 +56,7 @@ class ServeTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         base = os.path.realpath(cls.tmp.name)
         cls.notes = os.path.join(base, "notes")
+        cls.secret = os.path.join(base, "outside", "secret.md")
         reviews = os.path.join(base, "reviews")
         write(os.path.join(cls.notes, "doc.md"), DOC.format(notes=cls.notes, reviews=reviews))
         write(os.path.join(cls.notes, "sub", "other.md"), "# Other\n")
@@ -127,6 +130,44 @@ class ServeTest(unittest.TestCase):
         self.assertIn("sandbox", res.getheader("Content-Security-Policy"))
         self.assertEqual(res.getheader("X-Content-Type-Options"), "nosniff")
         self.assertEqual(res.getheader("Cross-Origin-Resource-Policy"), "same-origin")
+
+    def test_reads_stay_inside_while_a_file_becomes_a_symlink(self):
+        target = os.path.join(self.notes, "race.txt")
+        spare = os.path.join(self.notes, ".race")
+        stop = threading.Event()
+
+        def flip():
+            while not stop.is_set():
+                os.symlink(self.secret, spare)
+                os.replace(spare, target)
+                write(spare, "inside\n")
+                os.replace(spare, target)
+
+        write(target, "inside\n")
+        flipper = threading.Thread(target=flip)
+        flipper.start()
+        try:
+            bodies = {self.get("/notes/race.txt")[1] for _ in range(400)}
+        finally:
+            stop.set()
+            flipper.join()
+        self.assertEqual(bodies, {"inside\n", "Not found\n"})
+
+    def test_frontmatter_does_not_select_server_rendering(self):
+        assets = os.path.join(HERE, "..", "pandoc")
+        res = subprocess.run(
+            [
+                "pandoc",
+                "--from", os.path.join(assets, "reader.lua"),
+                "--to", "html5",
+                "--lua-filter", os.path.join(assets, "pv.lua"),
+                "--metadata", "srcdir=/tmp/example",
+            ],
+            input=b"---\nmounts: field-notes\n---\n\n![map](map.png)\n",
+            capture_output=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(b'src="file:///tmp/example/map.png"', res.stdout)
 
     def test_follows_changes_on_disk(self):
         path = os.path.join(self.notes, "sub", "other.md")
