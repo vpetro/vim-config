@@ -21,8 +21,8 @@ file current when you change a rule it describes.
    `stampfile=file://<abs path>`. `reader.lua` is a pandoc custom reader:
    it re-indents the lines of a multi-line comment that opens inside a list
    item, so the comment stays in the item, and then calls
-   `pandoc.read(text, "gfm")`. The rule was a function in `init.lua` until
-   the server needed it too. On success it writes `<same>.stamp.js` containing
+   `pandoc.read(text, "gfm")`. Both callers use this reader. After a
+   successful editor render, `render` writes `<same>.stamp.js` containing
    `window.__mdvStamp = "<stamp>";`, after the HTML exists. The first call also
    registers a buffer-local `BufWritePost` autocmd that calls `render(bufnr)`
    with no opener.
@@ -35,8 +35,7 @@ file current when you change a rule it describes.
    and opens the PDF with `vim.ui.open`. The default output is
    `~/Downloads/<name>.pdf`.
 2. `pv.lua` builds contents and separates the title in a final document pass.
-   Before that it runs three filter passes, in order: `Meta` (captures `srcdir`,
-   or `mounts` when the server renders),
+   Before that it runs three filter passes, in order: `Meta` (captures `srcdir`),
    the element pass (`RawBlock`, `RawInline`, `CodeBlock`, `Image`, `Link`),
    then `Blocks` (`annotate`). The split is required: `annotate` must see the
    `Div.pv` elements the element pass produced. Both passes traverse
@@ -99,81 +98,67 @@ section.
 
 ### The local server
 
-`serve.py` is a standard-library HTTP server for two directories:
-`/notes/` is `~/notes` and `/reviews/` is `~/.local/state/pi-pr-review`.
-It runs pandoc for every page request with the same template and filter as
-Neovim. It has no cache, so a page always shows the file on disk. It is
-started by hand and binds to `127.0.0.1` only. Do not add a host option, a
-LaunchAgent, editing, or search.
+`serve.py` renders files on disk through the shared reader, filter and
+template. It serves `~/notes` at `/notes/` and
+`~/.local/state/pi-pr-review` at `/reviews/`. It runs Pandoc per request
+without a cache. Keep it local and read-only. Network exposure, editing and
+automatic login startup require a separate request.
 
-Differences from the Neovim path, all selected by the caller:
+The caller selects HTTP rendering with `--variable mounts=<json>`.
+The JSON lists URL prefixes and their filesystem roots. The filter reads
+this value from `PANDOC_WRITER_OPTIONS.variables`, not document metadata.
+Frontmatter must not select a rendering mode. The `Meta` pass reads
+`srcdir` for the editor path.
 
-- `--metadata mounts=<json>` instead of `srcdir`. The value is a list of
-  `[URL prefix, directory]` pairs. With `mounts` set, `pv.lua` leaves
-  relative links and images alone, because the browser resolves them
-  against the document URL, and rewrites absolute paths and `file://` URLs
-  inside a mounted directory to the URL prefix. `~/` forms and the resolved
-  path of a symlinked root are in the list. Links to other local paths stay
-  as written and get `Not found` from the server.
-- `stampfile=/-/stamp/<mount>/<path>` and
-  `stamp=<mtime in ns>-<size>`, read before the file contents. The stamp
-  URL returns the current value as `window.__mdvStamp = "...";`. Reading
-  the stamp first means a write during the render causes one extra reload
-  instead of a missed one.
-- `mermaid=/-/mermaid.min.js`. The `-` path segment is reserved for the
-  server's own URLs; mount names never start with it.
-- `nonce=<random per response>`. The template puts it on its four script
-  tags and on the script element the poller creates.
-- Directory pages are HTML lists rendered with `--from html` through the
-  same template, so they get the page styles and the theme button. They
-  list directories and Markdown files. Other files are still served when a
-  document links to them.
+In HTTP mode, relative links and images stay relative to the document URL.
+Absolute local paths and `file://` URLs within a configured root become
+HTTP paths. Other local links are not made accessible. The caller includes
+the configured and resolved root paths and their `~/` forms.
 
-The security rules. Review reports contain text from pull requests, so
-treat every document as untrusted:
+The server provides Mermaid at `/-/mermaid.min.js` and reload stamps at
+`/-/stamp/<mount>/<path>`. The stamp combines modification time in
+nanoseconds and file size. Read it before the contents: an edit during
+rendering should trigger another reload, not leave stale HTML in the tab.
+Directory pages use the template but have no reload poller.
 
-- Requests need a `Host` of `127.0.0.1:<port>` or `localhost:<port>`.
-  Without this check a web page could reach the server through DNS
-  rebinding. Requests whose `Sec-Fetch-Site` is not `same-origin` or `none`
-  are refused unless they are navigations, and every response has
-  `Cross-Origin-Resource-Policy: same-origin` and `X-Frame-Options: DENY`,
-  so another site cannot embed or probe documents.
-- A path segment that is empty, starts with `.`, or decodes to something
-  containing `/` or NUL is `Not found`. The target is resolved with
-  `realpath` and must be inside the resolved root with no hidden component.
-  That one check covers traversal, symlinks out of the root, and symlinks
-  to hidden files. Directory pages apply it to each entry.
-- Raw HTML from a document never reaches the page. With `mounts` set,
-  `pv.lua` turns a raw HTML block into a code block and a raw inline tag
-  into text, drops HTML comments that are not review notes, and maps
-  `<br>` to a line break. Pandoc's writer escapes everything else. This is
-  not a sanitizer: nothing is parsed or allowed through. The Mermaid
-  `RawBlock` that `code_block` returns is safe from this rule because
-  pandoc does not run the filter again on an element a filter function
-  returned, only on its children. Note bodies are children, so raw HTML
-  inside a note gets the same treatment.
-- In the same mode the filter removes every metadata key except
-  `pagetitle`, `title`, `id`, `status`, and `date`. The `gfm` reader parses
-  YAML frontmatter, and a template variable set there (`theme`, `stamp`)
-  would otherwise be inserted raw into a script. Command-line variables
-  override document metadata, which covers `mermaid`, `stamp`, `stampfile`,
-  and `nonce`. A new template variable must be either passed by the server
-  or left out of the `shown` list.
-- The page policy is `default-src 'none'; script-src 'nonce-...';
-  style-src 'unsafe-inline'; img-src 'self' data:` with `base-uri`,
-  `form-action`, and `frame-ancestors` set to `'none'`. It is the second
-  layer: it blocks `javascript:` links, inline handlers, and frames if
-  something gets past the filter. `'strict-dynamic'` is left out on
-  purpose. With it, any script element created through the DOM runs, and
-  Mermaid builds DOM from diagram text. Styles need `'unsafe-inline'`
-  because Mermaid writes `<style>` elements and `style` attributes. The
-  link icons are `data:` images. Remote images do not load; that keeps a
-  page from contacting any other host.
-- Files that are not Markdown are served as `text/plain`, or with their
-  image type for the listed image extensions, always with
-  `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
-  sandbox` and `X-Content-Type-Options: nosniff`. An HTML or SVG file
-  opened directly therefore cannot run scripts in the server's origin.
+Treat document content as untrusted, including review reports that quote
+pull requests. Preserve these boundaries:
+
+- Bind only to `127.0.0.1`. Accept only the expected localhost Host values.
+  The Host check prevents DNS rebinding. Reject cross-site subresource
+  requests using Fetch Metadata, and retain the same-origin resource
+  policy and frame restrictions. External links may open documents as
+  top-level navigations.
+- Decode and validate path segments before access. Reject hidden names,
+  traversal, embedded separators and NUL. Resolve symlinks only to derive
+  a candidate path inside the mount. Then open each component relative to
+  the mount directory descriptor with `O_NOFOLLOW`. Use descriptors for
+  listing, type checks, stamps and reads. A pathname validation followed
+  by a separate pathname open permits a symlink-swap race.
+- Apply the same access checks to directory entries. Serve only regular
+  files and directories. Use nonblocking opens so a FIFO cannot stall a
+  request. Symlinks whose resolved targets remain inside the root work;
+  escapes and hidden targets do not. This is not a sandbox for a hostile
+  process with write access to the roots: hard links and moves of already
+  opened directories are outside this protection.
+- In HTTP mode, render raw HTML blocks as code and inline tags as text.
+  Keep the existing treatment of review notes, ordinary comments and
+  line breaks. Apply the rule inside review-note bodies too. This avoids
+  maintaining an HTML sanitizer. Renderer-generated Mermaid markup must
+  continue to work.
+- Retain only displayed document metadata: `pagetitle`, `title`, `id`,
+  `status` and `date`. Template variables enter scripts without HTML
+  escaping, so document metadata must not supply those variables. Supply
+  renderer-owned values from the caller.
+- Give each response a fresh script nonce. Apply it to the template's
+  scripts and the poller's script element. Keep scripts nonce-only and
+  omit `strict-dynamic`: Mermaid creates DOM from document content, and
+  the policy should not extend script permission to that content.
+  Inline styles are needed for the template and Mermaid. Permit local
+  and data images, but no remote images. Deny base URLs, forms and frames.
+- Serve other files as plain text or a recognized image type. Retain
+  `nosniff` and the sandbox policy so opening HTML or SVG directly cannot
+  execute scripts in the viewer's origin.
 
 ### Viewport-responsive screen width
 

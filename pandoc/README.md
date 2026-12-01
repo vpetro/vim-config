@@ -3,9 +3,9 @@
 `pandoc/` is the markdown preview for this Neovim config. `<leader>mp` (or
 `:MarkdownPreview`) renders the current buffer to a standalone HTML page with
 pandoc and opens it in the default browser. Saving the buffer re-renders the
-page, and the open tab reloads on its own. Nothing here touches the network:
-pandoc runs locally, Mermaid is vendored, the icons and styles are inlined, and
-the fonts are the ones installed on the machine.
+page, and the open tab reloads on its own. The renderer needs no remote
+services: pandoc runs locally, Mermaid is vendored, the icons and styles are
+inlined, and the fonts are the ones installed on the machine.
 
 ## Using it
 
@@ -40,9 +40,24 @@ Run:
 python3 ~/.config/nvim/pandoc/serve.py
 ```
 
-Open [Notes](http://127.0.0.1:8765/notes/) or [Review reports](http://127.0.0.1:8765/reviews/). Each document has its own URL, so you can keep several documents open in separate tabs. Open tabs refresh when their files change on disk. Neovim does not need to be open.
+Open [Notes](http://127.0.0.1:8765/notes/) or
+[Review reports](http://127.0.0.1:8765/reviews/). Each document has its own
+URL, so you can keep several documents open in separate tabs. Open document
+tabs refresh when their files change on disk. Reload a directory page to see
+new files. Neovim does not need to be open.
 
-The server uses the same Pandoc template, diagrams and review threads as the editor preview. It binds to localhost and serves only the two configured directories. Stop it with Ctrl-C. It does not start automatically at login.
+The server uses the same Pandoc template, diagrams and review threads as the
+editor preview. It binds to localhost and serves `~/notes` and
+`~/.local/state/pi-pr-review`. Hidden files and paths outside these roots
+are not served. Directory pages list folders and Markdown files; links can
+also open local images and plain-text files.
+
+For safety, the server displays embedded HTML as text and blocks remote
+images. Use Markdown syntax for images and links. These restrictions do not
+change the editor preview.
+
+Stop the server with Ctrl-C. It does not start automatically at login.
+Use `--port 8766` to choose a different port.
 
 ## Contents
 
@@ -218,6 +233,8 @@ under its Apache-2.0 option.
 | File | Role |
 |---|---|
 | `preview.html` | pandoc template: palettes, layout, toolbar, Mermaid setup, link icons, reload poller |
+| `reader.lua` | shared Markdown reader that preserves review comments inside list items |
+| `serve.py` | localhost directory browser and Markdown server |
 | `pv.lua` | pandoc Lua filter: review notes and threads, Mermaid fences, image paths, link service tags |
 | `mermaid.min.js` | vendored Mermaid |
 | `sample.md` | fixture that exercises every feature; open it after changing the template |
@@ -255,4 +272,9 @@ Safari both allow. `:MarkdownPdf` needs a Chrome-based browser in
 `/Applications`; footer page numbers need Chrome 131 or newer. Contents
 page numbers and PDF bookmarks were verified with Chrome 157. These depend
 on Chrome's print implementation, so recheck them after a browser upgrade.
+The local server also needs Python 3 on a system with descriptor-relative
+file access and `O_NOFOLLOW`. It was verified on macOS with Python 3.15.2,
+pandoc 3.14 and Chrome 158. No extra Python packages are needed. The HTTP
+viewer has not been checked in Safari or Firefox.
+
 See [new-computer setup](../docs/markdown-preview-setup.md) for restoration.
