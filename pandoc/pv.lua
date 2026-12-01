@@ -1,4 +1,5 @@
 local srcdir
+local mounts
 local who = {}
 local who_count = 0
 
@@ -131,6 +132,16 @@ local function is_relative(src)
   return not src:match("^%a[%w+.-]*:") and not src:match("^/") and not src:match("^#")
 end
 
+local function mounted(target)
+  local path = target:gsub("^file://", "")
+  for _, mount in ipairs(mounts) do
+    local prefix, root = mount[1], mount[2]
+    if path == root or path:sub(1, #root + 1) == root .. "/" then
+      return prefix .. path:sub(#root + 1)
+    end
+  end
+end
+
 local function raw_block(el)
   if not el.format:match("html") then
     return nil
@@ -138,6 +149,9 @@ local function raw_block(el)
   local thread = parse_thread(el.text)
   if thread then
     return note_div(thread)
+  end
+  if mounts then
+    return el.text:match("^%s*<!%-%-") and {} or pandoc.CodeBlock(el.text)
   end
 end
 
@@ -149,6 +163,12 @@ local function raw_inline(el)
   if thread then
     return note_span(thread)
   end
+  if mounts then
+    if el.text:match("^<!%-%-") then
+      return {}
+    end
+    return el.text:lower():match("^<br%s*/?>$") and pandoc.LineBreak() or pandoc.Str(el.text)
+  end
 end
 
 local function code_block(el)
@@ -158,6 +178,10 @@ local function code_block(el)
 end
 
 local function image(el)
+  if mounts then
+    el.src = mounted(el.src) or el.src
+    return el
+  end
   if srcdir and is_relative(el.src) then
     el.src = "file://" .. srcdir .. "/" .. el.src
     return el
@@ -223,11 +247,14 @@ local function service_for(target)
 end
 
 local function link(el)
+  if mounts then
+    el.target = mounted(el.target) or el.target
+  end
   local svc = service_for(el.target)
   if svc then
     el.attributes["data-svc"] = svc
-    return el
   end
+  return el
 end
 
 local function is_note(b)
@@ -365,7 +392,16 @@ local function entry_list(nodes)
   return pandoc.BulletList(items)
 end
 
+local shown = { pagetitle = true, title = true, id = true, status = true, date = true }
+
 local function contents(doc)
+  if mounts then
+    for key in pairs(doc.meta) do
+      if not shown[key] then
+        doc.meta[key] = nil
+      end
+    end
+  end
   local entries = entries_of(doc.blocks)
   local title
   if not doc.meta.title and is_title(entries) then
@@ -393,7 +429,9 @@ end
 return {
   {
     Meta = function(m)
-      if m.srcdir then
+      if m.mounts then
+        mounts = pandoc.json.decode(pandoc.utils.stringify(m.mounts))
+      elseif m.srcdir then
         srcdir = pandoc.utils.stringify(m.srcdir)
       end
     end,

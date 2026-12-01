@@ -32,6 +32,18 @@ the fonts are the ones installed on the machine.
   so it needs a Chrome-based browser installed (Chrome, Chromium, Brave, or
   Edge in `/Applications`).
 
+## Browse notes in a local server
+
+Run:
+
+```bash
+python3 ~/.config/nvim/pandoc/serve.py
+```
+
+Open [Notes](http://127.0.0.1:8765/notes/) or [Review reports](http://127.0.0.1:8765/reviews/). Each document has its own URL, so you can keep several documents open in separate tabs. Open tabs refresh when their files change on disk. Neovim does not need to be open.
+
+The server uses the same Pandoc template, diagrams and review threads as the editor preview. It binds to localhost and serves only the two configured directories. Stop it with Ctrl-C. It does not start automatically at login.
+
 ## Contents
 
 The HTML preview has a fixed contents panel on the left in windows at least

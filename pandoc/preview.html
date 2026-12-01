@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>$pagetitle$</title>
-<script>
+<script$if(nonce)$ nonce="$nonce$"$endif$>
 (function () {
   var t = null;
 $if(theme)$
@@ -561,9 +561,9 @@ $endif$
 $body$
 </main>
 $if(mermaid)$
-<script src="file://$mermaid$"></script>
+<script src="$mermaid$"$if(nonce)$ nonce="$nonce$"$endif$></script>
 $endif$
-<script>
+<script$if(nonce)$ nonce="$nonce$"$endif$>
 (function () {
   var root = document.documentElement;
   var themeBtn = document.querySelector(".toolbar .theme");
@@ -907,7 +907,7 @@ $endif$
 })();
 </script>
 $if(stampfile)$
-<script>
+<script$if(nonce)$ nonce="$nonce$"$endif$>
 (function () {
   var current = "$stamp$";
   var pending = false;
@@ -915,7 +915,10 @@ $if(stampfile)$
     if (pending) return;
     pending = true;
     var s = document.createElement("script");
-    s.src = "file://$stampfile$?t=" + Date.now();
+    s.src = "$stampfile$?t=" + Date.now();
+$if(nonce)$
+    s.nonce = "$nonce$";
+$endif$
     s.onload = s.onerror = function () {
       pending = false;
       s.remove();

@@ -612,57 +612,18 @@ do
     return src, name, outdir .. "/" .. key .. ".html", outdir .. "/" .. key .. ".stamp.js"
   end
 
-  local function indent_comments(lines)
-    local fence
-    local i = 1
-    while i <= #lines do
-      local line = lines[i]
-      local run = line:match("^%s*(```+)[^`]*$") or line:match("^%s*(~~~+)")
-      local indent = line:match("^(%s*)<!%-%-")
-      if fence then
-        if run and run:sub(1, #fence) == fence and line:match("^%s*[`~]+%s*$") then
-          fence = nil
-        end
-      elseif run then
-        fence = run
-      elseif indent and not line:find("-->", 1, true) then
-        local close = i + 1
-        while close <= #lines and not lines[close]:find("-->", 1, true) do
-          close = close + 1
-        end
-        if close <= #lines then
-          local min = #indent
-          for k = i + 1, close do
-            if lines[k]:match("%S") then
-              min = math.min(min, #lines[k]:match("^%s*"))
-            end
-          end
-          local pad = indent:sub(1, #indent - min)
-          for k = i + 1, close do
-            if lines[k]:match("%S") then
-              lines[k] = pad .. lines[k]
-            end
-          end
-          i = close
-        end
-      end
-      i = i + 1
-    end
-    return lines
-  end
-
   local function pandoc(bufnr, html, variables, on_done)
     local src, name = paths(bufnr)
     local cmd = {
       "pandoc",
-      "--from", "gfm",
+      "--from", assets .. "/reader.lua",
       "--to", "html5",
       "--standalone",
       "--template", assets .. "/preview.html",
       "--lua-filter", assets .. "/pv.lua",
       "--metadata", "pagetitle=" .. name,
       "--metadata", "srcdir=" .. vim.fn.fnamemodify(src, ":p:h"),
-      "--variable", "mermaid=" .. assets .. "/mermaid.min.js",
+      "--variable", "mermaid=file://" .. assets .. "/mermaid.min.js",
       "--output", html,
     }
     for _, v in ipairs(variables) do
@@ -670,8 +631,7 @@ do
       table.insert(cmd, v)
     end
     vim.fn.mkdir(outdir, "p")
-    local lines = indent_comments(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
-    vim.system(cmd, { stdin = lines, text = true }, function(res)
+    vim.system(cmd, { stdin = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), text = true }, function(res)
       vim.schedule(function()
         if res.code ~= 0 then
           vim.notify("mdpreview: " .. res.stderr, vim.log.levels.ERROR)
@@ -686,7 +646,7 @@ do
     local _, _, html, stampfile = paths(bufnr)
     renders = renders + 1
     local stamp = string.format("%d-%d", os.time(), renders)
-    pandoc(bufnr, html, { "stamp=" .. stamp, "stampfile=" .. stampfile }, function()
+    pandoc(bufnr, html, { "stamp=" .. stamp, "stampfile=file://" .. stampfile }, function()
       vim.fn.writefile({ 'window.__mdvStamp = "' .. stamp .. '";' }, stampfile)
       if on_done then
         on_done(html)

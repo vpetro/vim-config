@@ -11,12 +11,18 @@ file current when you change a rule it describes.
 1. `init.lua`, the `mdpreview` block. `:MarkdownPreview` / `<leader>mp` calls
    `render(bufnr, vim.ui.open)`. `render` calls the shared `pandoc()` helper,
    which pipes the buffer lines to pandoc on stdin and passes:
-   `--from gfm --to html5 --standalone --template pandoc/preview.html
+   `--from pandoc/reader.lua --to html5 --standalone
+   --template pandoc/preview.html
    --lua-filter pandoc/pv.lua --metadata pagetitle=<file name>
-   --metadata srcdir=<file dir> --variable mermaid=<abs path to mermaid.min.js>
+   --metadata srcdir=<file dir>
+   --variable mermaid=file://<abs path to mermaid.min.js>
    --output ~/.cache/nvim/mdpreview/<name>-<sha256(path)[1..8]>.html`, plus
    the caller's variables: `render` adds `stamp=<time>-<counter>` and
-   `stampfile=<abs path>`. On success it writes `<same>.stamp.js` containing
+   `stampfile=file://<abs path>`. `reader.lua` is a pandoc custom reader:
+   it re-indents the lines of a multi-line comment that opens inside a list
+   item, so the comment stays in the item, and then calls
+   `pandoc.read(text, "gfm")`. The rule was a function in `init.lua` until
+   the server needed it too. On success it writes `<same>.stamp.js` containing
    `window.__mdvStamp = "<stamp>";`, after the HTML exists. The first call also
    registers a buffer-local `BufWritePost` autocmd that calls `render(bufnr)`
    with no opener.
@@ -29,7 +35,8 @@ file current when you change a rule it describes.
    and opens the PDF with `vim.ui.open`. The default output is
    `~/Downloads/<name>.pdf`.
 2. `pv.lua` builds contents and separates the title in a final document pass.
-   Before that it runs three filter passes, in order: `Meta` (captures `srcdir`),
+   Before that it runs three filter passes, in order: `Meta` (captures `srcdir`,
+   or `mounts` when the server renders),
    the element pass (`RawBlock`, `RawInline`, `CodeBlock`, `Image`, `Link`),
    then `Blocks` (`annotate`). The split is required: `annotate` must see the
    `Div.pv` elements the element pass produced. Both passes traverse
@@ -41,10 +48,11 @@ file current when you change a rule it describes.
    reply `Div` after a paragraph would otherwise be wrapped as a note on that
    paragraph.
 3. `preview.html` is a pandoc template. `$pagetitle$` and `$body$` come from
-   pandoc; `$mermaid$`, `$stamp$`, `$stampfile$` come from `--variable` and are
-   inserted raw. `--metadata` values are HTML-escaped and YAML-parsed;
-   `--variable` values are neither. Keep paths in variables and titles in
-   metadata.
+   pandoc; `$mermaid$`, `$stamp$`, `$stampfile$`, and `$nonce$` come from
+   `--variable` and are inserted raw. `$mermaid$` and `$stampfile$` are
+   complete URLs: `file://` URLs from Neovim, HTTP paths from the server.
+   `--metadata` values are HTML-escaped and YAML-parsed; `--variable` values
+   are neither. Keep paths in variables and titles in metadata.
 4. In the browser: an inline `<head>` script sets `data-theme` before paint;
    the main script wires the toolbar, adds the reply toggles to threads,
    renders Mermaid, and navigates notes; the poller script reloads the page
@@ -85,6 +93,87 @@ the page. Verified in headless Chrome. Write the stamp file only after the HTML
 is complete; the reverse order can reload a stale page. The stamp is
 `os.time() .. "-" .. renders`; do not use `vim.uv.hrtime()`, which `tostring`
 formats in scientific notation.
+
+The server uses the same poller with an HTTP stamp URL. See the next
+section.
+
+### The local server
+
+`serve.py` is a standard-library HTTP server for two directories:
+`/notes/` is `~/notes` and `/reviews/` is `~/.local/state/pi-pr-review`.
+It runs pandoc for every page request with the same template and filter as
+Neovim. It has no cache, so a page always shows the file on disk. It is
+started by hand and binds to `127.0.0.1` only. Do not add a host option, a
+LaunchAgent, editing, or search.
+
+Differences from the Neovim path, all selected by the caller:
+
+- `--metadata mounts=<json>` instead of `srcdir`. The value is a list of
+  `[URL prefix, directory]` pairs. With `mounts` set, `pv.lua` leaves
+  relative links and images alone, because the browser resolves them
+  against the document URL, and rewrites absolute paths and `file://` URLs
+  inside a mounted directory to the URL prefix. `~/` forms and the resolved
+  path of a symlinked root are in the list. Links to other local paths stay
+  as written and get `Not found` from the server.
+- `stampfile=/-/stamp/<mount>/<path>` and
+  `stamp=<mtime in ns>-<size>`, read before the file contents. The stamp
+  URL returns the current value as `window.__mdvStamp = "...";`. Reading
+  the stamp first means a write during the render causes one extra reload
+  instead of a missed one.
+- `mermaid=/-/mermaid.min.js`. The `-` path segment is reserved for the
+  server's own URLs; mount names never start with it.
+- `nonce=<random per response>`. The template puts it on its four script
+  tags and on the script element the poller creates.
+- Directory pages are HTML lists rendered with `--from html` through the
+  same template, so they get the page styles and the theme button. They
+  list directories and Markdown files. Other files are still served when a
+  document links to them.
+
+The security rules. Review reports contain text from pull requests, so
+treat every document as untrusted:
+
+- Requests need a `Host` of `127.0.0.1:<port>` or `localhost:<port>`.
+  Without this check a web page could reach the server through DNS
+  rebinding. Requests whose `Sec-Fetch-Site` is not `same-origin` or `none`
+  are refused unless they are navigations, and every response has
+  `Cross-Origin-Resource-Policy: same-origin` and `X-Frame-Options: DENY`,
+  so another site cannot embed or probe documents.
+- A path segment that is empty, starts with `.`, or decodes to something
+  containing `/` or NUL is `Not found`. The target is resolved with
+  `realpath` and must be inside the resolved root with no hidden component.
+  That one check covers traversal, symlinks out of the root, and symlinks
+  to hidden files. Directory pages apply it to each entry.
+- Raw HTML from a document never reaches the page. With `mounts` set,
+  `pv.lua` turns a raw HTML block into a code block and a raw inline tag
+  into text, drops HTML comments that are not review notes, and maps
+  `<br>` to a line break. Pandoc's writer escapes everything else. This is
+  not a sanitizer: nothing is parsed or allowed through. The Mermaid
+  `RawBlock` that `code_block` returns is safe from this rule because
+  pandoc does not run the filter again on an element a filter function
+  returned, only on its children. Note bodies are children, so raw HTML
+  inside a note gets the same treatment.
+- In the same mode the filter removes every metadata key except
+  `pagetitle`, `title`, `id`, `status`, and `date`. The `gfm` reader parses
+  YAML frontmatter, and a template variable set there (`theme`, `stamp`)
+  would otherwise be inserted raw into a script. Command-line variables
+  override document metadata, which covers `mermaid`, `stamp`, `stampfile`,
+  and `nonce`. A new template variable must be either passed by the server
+  or left out of the `shown` list.
+- The page policy is `default-src 'none'; script-src 'nonce-...';
+  style-src 'unsafe-inline'; img-src 'self' data:` with `base-uri`,
+  `form-action`, and `frame-ancestors` set to `'none'`. It is the second
+  layer: it blocks `javascript:` links, inline handlers, and frames if
+  something gets past the filter. `'strict-dynamic'` is left out on
+  purpose. With it, any script element created through the DOM runs, and
+  Mermaid builds DOM from diagram text. Styles need `'unsafe-inline'`
+  because Mermaid writes `<style>` elements and `style` attributes. The
+  link icons are `data:` images. Remote images do not load; that keeps a
+  page from contacting any other host.
+- Files that are not Markdown are served as `text/plain`, or with their
+  image type for the listed image extensions, always with
+  `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
+  sandbox` and `X-Content-Type-Options: nosniff`. An HTML or SVG file
+  opened directly therefore cannot run scripts in the server's origin.
 
 ### Viewport-responsive screen width
 
@@ -411,7 +500,7 @@ Render the fixture directly:
 
 ```sh
 A=~/code/petro/vim-config/pandoc
-pandoc --from gfm --to html5 --standalone --template "$A/preview.html" --lua-filter "$A/pv.lua" --metadata pagetitle=sample.md --metadata "srcdir=$A" --variable "mermaid=$A/mermaid.min.js" --output /tmp/sample.html "$A/sample.md"
+pandoc --from "$A/reader.lua" --to html5 --standalone --template "$A/preview.html" --lua-filter "$A/pv.lua" --metadata pagetitle=sample.md --metadata "srcdir=$A" --variable "mermaid=file://$A/mermaid.min.js" --output /tmp/sample.html "$A/sample.md"
 rg -n '\$[a-z-]+\$' /tmp/sample.html || echo "template variables resolved"
 ```
 
@@ -470,6 +559,20 @@ continuation line, same as its tag line; on `-->`, one marker before `-->`;
 on a single-line note, the note splits and `-->` moves down; inside a list
 item, the base indent is the item's; below a single-line note or outside a
 comment, a fresh root note.
+
+After changing `serve.py`, or anything in `pv.lua`, `reader.lua`, or the
+template that the server relies on, run its tests. They start the server on
+a free port with temporary directories and cover rendering, the request
+boundary, and changes on disk:
+
+```sh
+python3 ~/code/petro/vim-config/tests/serve_test.py
+```
+
+The tests cannot run a browser. After a change to the page policy, the
+nonce, or the poller, also load a page with a diagram and a thread in
+Chrome, check the console for policy violations, and edit the file to see
+the tab reload.
 
 Check the parser directly when touching `parse_thread`:
 
