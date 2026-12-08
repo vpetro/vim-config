@@ -135,12 +135,14 @@ end
 
 local function mounted(target)
   local path = target:gsub("^file://", "")
+  local depth, url = -1, nil
   for _, mount in ipairs(mounts) do
     local prefix, root = mount[1], mount[2]
-    if path == root or path:sub(1, #root + 1) == root .. "/" then
-      return prefix .. path:sub(#root + 1)
+    if #root > depth and (path == root or path:sub(1, #root + 1) == root .. "/") then
+      depth, url = #root, prefix .. path:sub(#root + 1)
     end
   end
+  return url
 end
 
 local function raw_block(el)

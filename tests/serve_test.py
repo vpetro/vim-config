@@ -83,6 +83,21 @@ Write `<!-- PV: inline example -->` or:
 """
 
 
+EXAMPLES = """# Examples
+
+A code span that crosses lines: `<!-- PV: span
+example -->` ends here.
+
+    <!-- PV: indented example -->
+
+> ```markdown
+> <!-- PV: quoted fence example -->
+> ```
+
+<!-- PV: the only real note -->
+"""
+
+
 def write(path, text, mtime=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -104,6 +119,7 @@ class ServeTest(unittest.TestCase):
         write(os.path.join(cls.plans, "followup.md"), FOLLOWUP, later + 30)
         write(os.path.join(cls.plans, "open <img src=x onerror=alert(1)>.md"), "<!-- PV: first note -->\n", later + 20)
         write(os.path.join(cls.plans, "answered.md"), ANSWERED, later + 10)
+        write(os.path.join(cls.plans, "examples.md"), EXAMPLES, later + 5)
         write(os.path.join(cls.plans, ".hidden.md"), "<!-- PV: hidden -->\n", later + 40)
         write(os.path.join(cls.plans, ".secret", "inside.md"), "<!-- PV: hidden -->\n", later + 40)
         write(os.path.join(cls.plans, "live", "start.md"), "# Start\n")
@@ -124,7 +140,11 @@ class ServeTest(unittest.TestCase):
         write(os.path.join(base, "outside", "secret.md"), "secret\n")
         os.symlink(os.path.join(base, "outside", "secret.md"), os.path.join(cls.notes, "escape.md"))
         os.symlink(os.path.join(base, "outside"), os.path.join(cls.notes, "escape"))
-        cls.server = serve.create(*serve.options(["--port", "0", "--mount", "plans:Plans <b>=" + cls.plans]))
+        cls.server = serve.create(
+            *serve.options(
+                ["--port", "0", "--mount", "project=" + os.path.join(base, "repo"), "--mount", "plans:Plans <b>=" + cls.plans]
+            )
+        )
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
@@ -188,7 +208,7 @@ class ServeTest(unittest.TestCase):
 
     def test_reads_mounts_from_the_config_file_and_flags(self):
         mounts = self.server.mounts
-        self.assertEqual(list(mounts), ["notes", "reviews", "wiki", "plans"])
+        self.assertEqual(list(mounts), ["notes", "reviews", "wiki", "project", "plans"])
         self.assertEqual(mounts["notes"], ("Notes", self.notes))
         self.assertEqual(mounts["reviews"], ("reviews", os.path.join(os.path.dirname(self.notes), "reviews")))
         self.assertEqual(mounts["wiki"], ("Wiki", os.path.join(os.path.dirname(self.notes), "wiki")))
@@ -221,6 +241,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(pending["plans/followup.md"], ["1", "5"])
         self.assertEqual(pending["plans/open <img src=x onerror=alert(1)>.md"], ["1", "1"])
         self.assertNotIn("plans/answered.md", pending)
+        self.assertEqual(pending["plans/examples.md"], ["1", "1"])
         self.assertNotIn("notes/doc.md", pending)
         recent = [row[0] for row in self.rows(body, "Recently updated")]
         self.assertEqual(
@@ -230,7 +251,7 @@ class ServeTest(unittest.TestCase):
         self.assertIn('href="./plans/open%20%3Cimg%20src%3Dx%20onerror%3Dalert%281%29%3E.md"', body)
         self.assertEqual(
             re.findall(r'<li><a href="([^"]*)"', body.split(">Mounts</h2>")[1]),
-            ["./notes/", "./reviews/", "./plans/"],
+            ["./notes/", "./reviews/", "./project/", "./plans/"],
         )
         main = body.split("<main>")[1].split("</main>")[0]
         for text in ("<img", "<b>", "hidden", "secret", "escape", "wiki"):
@@ -272,6 +293,7 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(self.get(path, cross)[0].status, 403, path)
         for path in (
             "/plans/.hidden.md",
+            "/project/.local/plans/followup.md",
             "/plans/.secret/inside.md",
             "/-/stamp/plans/.secret",
             "/-/stamp/notes/escape",

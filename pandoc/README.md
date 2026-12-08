@@ -9,14 +9,20 @@ inlined, and the fonts are the ones installed on the machine.
 
 ## Using it
 
-- `<leader>mp` in any buffer renders it and opens the result. The page is
-  written under `~/.cache/nvim/mdpreview/`, named after the file plus a short
-  hash of its path, so two files with the same name do not collide. The
-  directory is safe to delete at any time.
-- After the first render, every `:w` on that buffer regenerates the page. The
-  tab notices within about a second and reloads, keeping its scroll position.
-- The buffer contents go to pandoc, not the file on disk, so unsaved edits are
-  included.
+- `<leader>mp` opens the current buffer in the default browser. When the local
+  preview server is running and the file sits inside a configured mount, it
+  opens the localhost URL so both `:w` in Neovim and edits made outside Neovim
+  refresh the tab. Otherwise it renders a standalone page under
+  `~/.cache/nvim/mdpreview/`, named after the file plus a short hash of its
+  path so two files with the same name do not collide. That cache directory is
+  safe to delete at any time.
+- For standalone previews, every `:w` on that buffer regenerates the page and
+  the tab reloads within about a second, keeping its scroll position. For
+  server-backed previews, saving in Neovim updates the file on disk and the
+  server's poller reloads the tab.
+- Standalone previews pipe the buffer contents to pandoc, so unsaved edits are
+  included. Server-backed previews show the saved file on disk; if the buffer
+  has unsaved changes, Neovim notes that you need to save to update the page.
 - The toolbar at the top right toggles light and dark. The choice is saved in
   the browser. With no saved choice the page follows the OS setting.
 - When the document has review notes, the toolbar also shows their count

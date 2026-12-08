@@ -746,7 +746,8 @@ do
   local function served(bufnr)
     local src = vim.api.nvim_buf_get_name(bufnr)
     local real = vim.bo[bufnr].buftype == "" and src ~= "" and vim.uv.fs_realpath(src)
-    if not real or not (real:lower():match("%.md$") or real:lower():match("%.markdown$")) then
+    local stat = real and vim.uv.fs_stat(real)
+    if not stat or not (real:lower():match("%.md$") or real:lower():match("%.markdown$")) then
       return nil
     end
     local mounts, port = settings()
@@ -771,11 +772,11 @@ do
       end
     end
     if found then
-      return port, found
+      return port, found, ("%.0f-%.0f"):format(stat.dev, stat.ino)
     end
   end
 
-  local function probe(port, path, on_done)
+  local function probe(port, path, file, on_done)
     local tcp = vim.uv.new_tcp()
     local timer = vim.uv.new_timer()
     local head = ""
@@ -800,8 +801,10 @@ do
       tcp:write(("GET /-/stamp%s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n\r\n"):format(path, port))
       tcp:read_start(function(failed, chunk)
         head = head .. (chunk or "")
-        if failed or not chunk or #head >= 12 then
-          finish(head:match("^HTTP/%d%.%d 200") ~= nil)
+        local last = head:find("\r\n\r\n", 1, true)
+        if failed or not chunk or last or #head > 8192 then
+          local fields = head:sub(1, last and last + 1 or 0):lower()
+          finish(fields:match("^http/%d%.%d 200 ") ~= nil and fields:match("\r\nx%-mdpreview%-file: ([^\r\n]*)\r\n") == file)
         end
       end)
     end)
@@ -821,11 +824,11 @@ do
   function mdpreview.open()
     local bufnr = vim.api.nvim_get_current_buf()
     vim.api.nvim_clear_autocmds({ group = group, buffer = bufnr })
-    local port, path = served(bufnr)
+    local port, path, file = served(bufnr)
     if not port then
       return static(bufnr)
     end
-    probe(port, path, function(ok)
+    probe(port, path, file, function(ok)
       if not vim.api.nvim_buf_is_valid(bufnr) then
         return
       end

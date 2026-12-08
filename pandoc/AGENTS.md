@@ -214,8 +214,14 @@ A mount whose directory does not exist does not stop the server. Its URLs
 return 404 and the home page omits it until the directory appears.
 
 `links()` builds the `mounts` variable from the same table, so absolute
-local links resolve across every configured mount. `init.lua` has its own
-copy of the built-in list (`defaults`); change both together.
+local links resolve across every configured mount. When one mount root is
+inside another (`project` and `project/.local/plans`), `mounted()` in
+`pv.lua` uses the longest root that contains the path, whatever the order
+of the table. The first match would send a link to a plan through
+`/project/.local/plans/...`, which the hidden-name rule rejects. A link
+that only the outer mount contains still gets the outer URL, and the
+server still returns 404 for a hidden segment in it. `init.lua` has its
+own copy of the built-in list (`defaults`); change both together.
 
 #### Home page, directory pages and their stamps
 
@@ -232,18 +238,28 @@ still list in-mount symlinks through `locate()`.
 
 Bounds:
 
-- 20,000 directory entries per mount and 24 levels. Entries are visited
-  in sorted order, so a truncated walk returns the same subset each time.
-  An unstable subset would change the stamp on every poll and reload the
-  tab in a loop.
+- The walk reads at most 20,000 directory entries per mount, to a depth
+  of 24. The limit is applied while reading a directory, not after: the
+  walk takes the entries `scandir` returns until the budget is spent and
+  sorts only those. A directory larger than the remaining budget is
+  truncated in directory order, which does not change while the
+  directory is unchanged, so the subset and the stamp stay the same
+  between polls. Subdirectories are not opened once the budget is spent.
+- A directory page and its stamp read at most 20,000 entries of that
+  directory, with the same truncation.
 - Note counts are cached per file by modification time and size. Only
   changed files are read again. Files over 4 MB are listed but not
   parsed.
-- A scan result is reused for at least 0.5 seconds and for 20 times the
-  duration of the scan that produced it. Polling therefore costs at most
-  about 5% of one core for any tree size. A warm scan of 5,000 files took
-  25 ms on the development Mac; the first scan, which reads every file,
-  took 0.8 s.
+- `Cache` holds a scan result for at least 0.5 seconds and for 20 times
+  the duration of the scan that produced it. The index has one entry;
+  directory listings have one per directory, keyed by mount, device and
+  inode, and the table is emptied when it reaches 64 directories. Polling therefore costs at
+  most about 5% of one core per polled page for any tree size. A request
+  that finds a fresh entry does no directory reads beyond `locate()`.
+- Measured on the development Mac: a warm index scan of 5,000 files took
+  25 ms and the first scan, which reads every file, 0.8 s. The stamp of
+  a directory with 60,000 files took 50 ms to compute and 4 ms from the
+  cache.
 
 Stamps:
 
@@ -252,11 +268,16 @@ Stamps:
   page does not reload it.
 - `/-/stamp/<mount>/<dir>` is a hash of the directory page's entries with
   each listed file's modification time and size.
-- `/-/stamp/<mount>/<file>` is unchanged.
+- `/-/stamp/<mount>/<file>` has the same body as before. Its response
+  also has an `X-Mdpreview-File: <device>-<inode>` header, taken from the
+  descriptor the server opened. Neovim uses it; see "Neovim opens the
+  server URL". Do not put a filesystem path in any response.
 
 A stamp request never runs Pandoc. The home page and `/-/stamp/` read the
-same cached scan, and a directory page computes its stamp from the entries
-it renders, so a page always embeds the stamp of the data it shows.
+same cached scan, and a directory page and its stamp read the same cached
+listing, so a page always embeds the stamp of the data it shows. A page
+opened within the hold time of an earlier scan can show that scan; the
+next poll reloads it.
 
 The home and directory pages are HTML built in Python and parsed by
 pandoc's `html` reader. Escape text with `html.escape` and URLs with
@@ -274,13 +295,45 @@ note rules of `pv.lua` on the raw bytes. Keep the two in step: the tag
 pattern, the eight-letter limit, the `markers` denylist and the `>` depth
 markers (see "Review note rules").
 
-`comments()` collects HTML comments line by line. It skips fenced code
-blocks and inline code spans within one line, because documents that
-describe the convention quote notes in both. It does not recognize
-indented code blocks or code spans that cross lines; a quoted note there
-is counted. The scanner is linear in the file size. A regular expression
-with lazy matching was rejected: document content is untrusted, the scan
-holds the index lock, and a crafted file could hold it for minutes.
+Documents that describe the convention quote notes in code, and a quoted
+note must not be counted. `comments()` therefore follows the same two
+steps as the renderer:
+
+1. `reindent()` is a port of `indent_comments` in `reader.lua`. The
+   padding it adds can move a line into a paragraph or a list item, so
+   the scan has to apply it first. Change the two together.
+2. A line scanner follows the block structure that decides where
+   CommonMark sees a comment: block quotes, list items and their content
+   columns, fenced and indented code blocks, HTML blocks, thematic breaks
+   and setext underlines, headings, and paragraphs with lazy continuation
+   lines. A comment that starts a line is a block comment and runs to the
+   first later line with `-->`, or to the end of its container. Paragraph
+   and heading text is scanned as a whole, so a code span can cross
+   lines; backslash escapes are honored.
+
+The scanner was checked against Pandoc's output, not against the
+specification. Two results of that check are easy to undo by accident.
+Pandoc looks for the closing `-->` of a block comment only after the
+opening `<!--`, so `<!-->` opens a comment that continues on the
+following lines. `parse_thread` in `pv.lua` rejects a block comment that
+has text after `-->` on its last line.
+
+Known differences, all of which count a comment that Pandoc does not
+render as a note: a comment inside `$...$` math, inside a footnote that
+nothing references, or inside the attributes of an inline HTML tag. A
+comment in YAML frontmatter is never counted.
+
+To check a change, generate documents that nest these constructs at
+random, count the notes in Pandoc's output (`--to json` with `reader.lua`
+and `pv.lua`; a note is a `Div` or `Span` with class `pv`), and compare
+with `review()`. The version committed with the scanner agreed with
+Pandoc 3.14 on 5,000 generated documents and on `sample.md`,
+`README.md` and this file. The generator is not in the repository.
+
+The scanner is linear in the file size. A regular expression with lazy
+matching was rejected: document content is untrusted, the scan holds the
+index lock, and a crafted file could hold it for minutes. List nesting is
+capped at 32 levels for the same reason.
 
 A comment is a thread when its first non-blank line has a tag. Every later
 tag line is a message, whatever its depth. The thread is pending when its
@@ -305,11 +358,19 @@ else `port` in the file, else 8765. Neovim cannot see flags passed to
 file.
 
 It then requests `/-/stamp/<mount>/<path>` from `127.0.0.1:<port>` on a
-`vim.uv` TCP handle with a 500 ms limit. On a 200 it opens
-`http://127.0.0.1:<port>/<mount>/<path>`. A bare connect was not enough:
-the request also fails when another program has the port, or when the
-running server started before the mount was added to the file. Both cases
-should get the static preview, not a 404 page.
+`vim.uv` TCP handle with a 500 ms limit. It opens
+`http://127.0.0.1:<port>/<mount>/<path>` only when the response is a 200
+and its `X-Mdpreview-File` header equals the device and inode of the
+buffer's file (`fs_stat` on the resolved path). The header shows that the
+listener is this server and that the URL is this file.
+
+Weaker checks were tried and rejected. A bare connect opens a 404 page
+when another program has the port or the server started before the mount
+was added. A 200 alone opens the wrong document when the mounts file was
+edited after the server started and the same file name exists under the
+old root. The modification time and size in the stamp body would also
+match a copy of the file. Sending the path to the server for comparison
+would give it to whatever program has the port.
 
 A server-backed preview registers no `BufWritePost` autocmd, because the
 server reloads the tab when the file changes. It also clears the autocmd
@@ -320,8 +381,8 @@ the saved file.
 Everything else keeps the `file://` preview and its `BufWritePost` render:
 unnamed and special buffers, files not named `.md` or `.markdown`, files
 that do not exist on disk, files outside every mount, hidden segments
-below the mount root, and a failed request. `:MarkdownPdf` never uses the
-server.
+below the mount root, and a request that fails or names another file.
+`:MarkdownPdf` never uses the server.
 
 #### Running under launchd
 
@@ -740,11 +801,12 @@ python3 ~/code/petro/vim-config/tests/serve_test.py
 ```
 
 After changing the server routing in `init.lua`, run its headless check.
-It loads the `mdpreview` block from `init.lua`, starts `serve.py` on a
-free port, and uses a temporary `HOME`, config and cache:
+Run it from the checkout. It loads the `mdpreview` block from `init.lua`,
+starts `serve.py` on a free port, and uses a temporary `HOME`, config and
+cache:
 
 ```sh
-nvim --clean --headless -l ~/code/petro/vim-config/tests/mdpreview_test.lua
+nvim --clean --headless -l tests/mdpreview_test.lua
 ```
 
 The tests cannot run a browser. After a change to the page policy, the

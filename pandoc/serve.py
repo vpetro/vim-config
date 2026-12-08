@@ -3,6 +3,7 @@ import argparse
 import bisect
 import hashlib
 import html
+import itertools
 import json
 import os
 import re
@@ -42,13 +43,34 @@ PAGE = (
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 MARKERS = {b"TODO", b"NOTE", b"FIXME", b"HACK", b"XXX", b"BUG", b"TBD", b"WIP", b"NB", b"PS"}
-FENCE = re.compile(rb"[ \t]*(`{3,}|~{3,})")
-TOKEN = re.compile(rb"`+|<!--")
+FENCE = re.compile(rb"`{3,}|~{3,}")
+ITEM = re.compile(rb"(?:[-+*]|[0-9]{1,9}[.)])(?=[ \t]|\r?$)")
+PLAIN = re.compile(rb"\s*(```+(?=[^`]*$)|~~~+)")
+RULE = re.compile(rb"(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,})\r?$")
+HEADING = re.compile(rb"#{1,6}(?:[ \t]|\r?$)")
+BLOCK = re.compile(
+    rb"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir"
+    rb"|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend"
+    rb"|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td"
+    rb"|tfoot|th|thead|title|tr|track|ul)(?:[ \t]|/?>|\r?$)",
+    re.I,
+)
+ALONE = re.compile(rb"(?:<[a-z][a-z0-9-]*(?:[ \t][^<>]*)?/?>|</[a-z][a-z0-9-]*[ \t]*>)[ \t\r]*$", re.I)
+OPAQUE = (
+    (re.compile(rb"<(?:script|pre|style|textarea)(?:[ \t>]|\r?$)", re.I), (b"</script>", b"</pre>", b"</style>", b"</textarea>")),
+    (re.compile(rb"<\?"), (b"?>",)),
+    (re.compile(rb"<!\[CDATA\["), (b"]]>",)),
+    (re.compile(rb"<![a-z]", re.I), (b">",)),
+)
+TOKEN = re.compile(rb"\\[!-/:-@\[-`{-~]|`+|<!--")
+RUN = re.compile(rb"`+")
+NESTING = 32
 TAG = re.compile(rb"(?:[ \t\r\f\v]*>)*[ \t\r\f\v]*([A-Z]+):")
 RECENT = 30
 ENTRIES = 20000
 DEPTH = 24
 SIZE = 4 << 20
+KEPT = 64
 REFRESH = 0.5
 LOAD = 20
 
@@ -76,48 +98,207 @@ def links(mounts):
     return json.dumps(pairs)
 
 
-def comments(text):
-    found, fence, note = [], None, None
-    for line in text.split(b"\n"):
-        start = 0
-        if note is not None:
-            end = line.find(b"-->")
+def margin(text, col=0):
+    rest = text.lstrip(b" \t")
+    for byte in text[:len(text) - len(rest)]:
+        col += 4 - col % 4 if byte == 9 else 1
+    return col, rest
+
+
+def marker(rest, col):
+    col, rest = col + 1, rest[1:]
+    if rest[:1] in (b" ", b"\t"):
+        col, rest = col + (1 if rest[:1] == b" " else 4 - col % 4), rest[1:]
+    return (col,) + margin(rest, col)
+
+
+def spans(text, found):
+    runs = {}
+    for run in RUN.finditer(text):
+        runs.setdefault(run.end() - run.start(), []).append(run.start())
+    at = 0
+    while True:
+        token = TOKEN.search(text, at)
+        if token is None:
+            return
+        at = token.end()
+        if token.group() == b"<!--":
+            if text.startswith((b">", b"->"), at):
+                continue
+            end = text.find(b"-->", at)
             if end < 0:
-                note.append(line)
-                continue
-            note.append(line[:end])
-            found.append(note)
-            note, start = None, end + 3
-        elif fence:
-            rest = line.strip()
-            if rest.startswith(fence) and not rest.strip(fence[:1]):
+                return
+            found.append(text[at:end].split(b"\n"))
+            at = end + 3
+        elif token.group().startswith(b"`"):
+            same = runs.get(at - token.start(), ())
+            after = bisect.bisect_left(same, at)
+            if after < len(same):
+                at = same[after] + at - token.start()
+
+
+def reindent(lines):
+    closing, last = [len(lines)] * (len(lines) + 1), len(lines)
+    for n in range(len(lines) - 1, -1, -1):
+        if b"-->" in lines[n]:
+            last = n
+        closing[n] = last
+    fence = None
+    n = 0
+    while n < len(lines):
+        line = lines[n]
+        run = PLAIN.match(line)
+        if fence:
+            if run and run.group(1).startswith(fence) and not line.strip().strip(b"`~"):
                 fence = None
-            continue
-        else:
-            opened = FENCE.match(line)
-            if opened and not (opened.group(1).startswith(b"`") and b"`" in line[opened.end():]):
-                fence = opened.group(1)
-                continue
-        tokens = list(TOKEN.finditer(line, start))
-        ticks = {}
-        for n, token in enumerate(tokens):
-            if token.group() != b"<!--":
-                ticks.setdefault(len(token.group()), []).append(n)
-        n = 0
-        while n < len(tokens):
-            token = tokens[n]
-            if token.group() == b"<!--":
-                end = line.find(b"-->", token.end())
+        elif run:
+            fence = run.group(1)
+        elif line.lstrip().startswith(b"<!--") and b"-->" not in line and closing[n + 1] < len(lines):
+            indent = line[:len(line) - len(line.lstrip())]
+            least = len(indent)
+            for k in range(n + 1, closing[n + 1] + 1):
+                if lines[k].strip():
+                    least = min(least, len(lines[k]) - len(lines[k].lstrip()))
+            for k in range(n + 1, closing[n + 1] + 1):
+                if lines[k].strip():
+                    lines[k] = indent[:len(indent) - least] + lines[k]
+            n = closing[n + 1]
+        n += 1
+    return lines
+
+
+def comments(text):
+    found, para, offsets = [], [], []
+    note = fence = html = bare = None
+    quoted = inside = 0
+    lines = reindent(text.split(b"\n"))
+    if lines[0].rstrip() == b"---" and len(lines) > 1 and lines[1].strip():
+        for n in range(1, len(lines)):
+            if lines[n].rstrip() in (b"---", b"..."):
+                del lines[:n + 1]
+                break
+
+    def flush():
+        if para:
+            spans(b"\n".join(para), found)
+            del para[:]
+
+    def kept():
+        live = []
+        for d, n in offsets:
+            if d > depth or n > (col if d == depth else marks[d]):
+                break
+            live.append((d, n))
+        return live
+
+    for line in lines:
+        col, rest = margin(line)
+        marks, origin = [], 0
+        while rest.startswith(b">") and len(marks) < NESTING:
+            if col - max([n for d, n in offsets if d == len(marks) and n <= col], default=origin) > 3:
+                break
+            marks.append(col)
+            origin, col, rest = marker(rest, col)
+        depth = len(marks)
+        blank = not rest.strip()
+        raw = note or fence or html
+        if raw and (depth == raw[1] and (blank or col >= raw[2]) or depth > raw[1] and marks[raw[1]] >= raw[2]):
+            if note:
+                body = rest if raw[1] else line
+                end = body.rfind(b"-->")
                 if end < 0:
-                    note = [line[token.end():]]
+                    note[0].append(body)
+                    continue
+                if not body[end + 3:].strip():
+                    found.append(note[0] + [body[:end]])
+                note = None
+            elif fence:
+                if depth == raw[1] and col - raw[2] < 4 and rest.startswith(raw[0]) and not rest.strip().strip(raw[0][:1]):
+                    fence = None
+            elif any(end in line.lower() for end in raw[0]) or (blank and depth == raw[1] and not raw[0]):
+                html = None
+            continue
+        note = fence = html = None
+        if blank:
+            flush()
+            quoted = depth
+            if bare is not None:
+                del offsets[bare:]
+            while offsets and offsets[-1][0] > depth:
+                offsets.pop()
+            continue
+        live = kept()
+        if depth > (inside if para else quoted) or (len(live) < len(offsets) and offsets[len(live)][0] < depth):
+            flush()
+            offsets = live
+        quoted, bare = depth, None
+        while True:
+            live = kept()
+            base = live[-1][1] if live and live[-1][0] == depth else origin
+            matched = para and len(live) == len(offsets) and depth >= inside
+            if col - base >= 4:
+                if para:
+                    para.append(rest)
+                else:
+                    offsets = live
+                break
+            if rest.startswith(b">") and depth < NESTING:
+                marks.append(col)
+                origin, col, rest = marker(rest, col)
+                depth += 1
+                flush()
+                offsets, quoted = live, depth
+                if not rest.strip():
                     break
-                found.append([line[token.end():end]])
-                while n < len(tokens) and tokens[n].start() < end + 3:
-                    n += 1
-            else:
-                same = ticks[len(token.group())]
-                after = bisect.bisect_right(same, n)
-                n = same[after] + 1 if after < len(same) else n + 1
+                continue
+            if RULE.match(rest) or (matched and rest[:1] in b"=-" and not rest.strip().strip(rest[:1])):
+                flush()
+                offsets = live
+                break
+            opened = FENCE.match(rest)
+            if opened and not (opened.group().startswith(b"`") and b"`" in rest[opened.end():]):
+                flush()
+                offsets, fence = live, (opened.group(), depth, base)
+                break
+            if rest.startswith(b"<!--"):
+                flush()
+                offsets = live
+                end = rest.rfind(b"-->", 4)
+                if end < 0:
+                    note = ([rest[4:]], depth, base)
+                elif not rest[end + 3:].strip():
+                    found.append([rest[4:end]])
+                break
+            opaque = [ends for start, ends in OPAQUE if start.match(rest)]
+            if opaque or BLOCK.match(rest) or (not matched and ALONE.match(rest)):
+                flush()
+                offsets = live
+                if not opaque or not any(end in rest.lower() for end in opaque[0]):
+                    html = (opaque[0] if opaque else (), depth, base)
+                break
+            if HEADING.match(rest):
+                flush()
+                offsets = live
+                spans(rest, found)
+                break
+            item = ITEM.match(rest)
+            if item and len(live) < NESTING:
+                start = col + item.end()
+                after, body = margin(rest[item.end():], start)
+                first = item.group() in (b"-", b"+", b"*", b"1.", b"1)")
+                if not matched or (first and body.strip()):
+                    flush()
+                    offsets = live + [(depth, after if start < after <= start + 4 and body.strip() else start + 1)]
+                    if not body.strip():
+                        bare = len(live)
+                        break
+                    col, rest = after, body
+                    continue
+            if not para:
+                offsets, inside = live, depth
+            para.append(rest)
+            break
+    flush()
     return found
 
 
@@ -140,22 +321,32 @@ def review(text):
     return pending, total
 
 
+class Cache:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.held = {}
+
+    def get(self, key, build):
+        with self.lock:
+            started = time.monotonic()
+            held = self.held.get(key)
+            if held is None or started >= held[0]:
+                value = build()
+                ended = time.monotonic()
+                if len(self.held) >= KEPT:
+                    self.held.clear()
+                held = self.held[key] = (ended + max(REFRESH, LOAD * (ended - started)), value)
+            return held[1]
+
+
 class Index:
     def __init__(self, mounts):
         self.mounts = mounts
-        self.lock = threading.Lock()
+        self.cache = Cache()
         self.counts = {}
-        self.view = None
-        self.due = 0
 
     def get(self):
-        with self.lock:
-            started = time.monotonic()
-            if self.view is None or started >= self.due:
-                self.view = self.scan()
-                ended = time.monotonic()
-                self.due = ended + max(REFRESH, LOAD * (ended - started))
-            return self.view
+        return self.cache.get(None, self.scan)
 
     def scan(self):
         counts, files, mounts = {}, [], []
@@ -178,19 +369,17 @@ class Index:
     def walk(self, fd, path, depth, budget, counts, files):
         try:
             with os.scandir(fd) as found:
-                entries = sorted(found, key=lambda entry: entry.name)
+                entries = sorted(itertools.islice(found, budget[0]), key=lambda entry: entry.name)
         except OSError:
             return
+        budget[0] -= len(entries)
         for entry in entries:
-            if budget[0] <= 0:
-                return
-            budget[0] -= 1
             name = entry.name
             if not plain(name):
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if depth < DEPTH:
+                    if depth < DEPTH and budget[0] > 0:
                         child = os.open(name, NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
                         try:
                             self.walk(child, path + "/" + name, depth + 1, budget, counts, files)
@@ -236,8 +425,10 @@ class Handler(BaseHTTPRequestHandler):
         if not getattr(self, "path", "").startswith("/-/stamp/"):
             super().log_request(code, size)
 
-    def reply(self, status, content_type, body, policy=INERT):
+    def reply(self, status, content_type, body, policy=INERT, headers=()):
         self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Security-Policy", policy)
@@ -247,8 +438,10 @@ class Handler(BaseHTTPRequestHandler):
     def fail(self, status, text=None):
         self.reply(status, TEXT, (text or status.phrase).encode() + b"\n")
 
-    def stamp(self, mark):
-        self.reply(HTTPStatus.OK, "text/javascript", 'window.__mdvStamp = "{}";\n'.format(mark).encode())
+    def stamp(self, mark, headers=()):
+        self.reply(
+            HTTPStatus.OK, "text/javascript", 'window.__mdvStamp = "{}";\n'.format(mark).encode(), headers=headers
+        )
 
     def page(self, source, reader, title, variables=()):
         nonce = secrets.token_urlsafe(16)
@@ -341,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
     def entries(self, names, fd):
         dirs, files = [], []
         with os.scandir(fd) as found:
-            for entry in found:
+            for entry in itertools.islice(found, ENTRIES):
                 name = entry.name
                 if not plain(name):
                     continue
@@ -405,7 +598,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Location", path + "/")
                     self.send_header("Content-Length", "0")
                     return self.end_headers()
-                dirs, files = self.entries(names, fd)
+                dirs, files = self.server.listings.get(
+                    (names[0], st.st_dev, st.st_ino), lambda: self.entries(names, fd)
+                )
                 if stamped:
                     return self.stamp(digest((dirs, files)))
                 return self.directory(names, dirs, files)
@@ -413,7 +608,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(HTTPStatus.NOT_FOUND, "Not found")
             mark = "{}-{}".format(st.st_mtime_ns, st.st_size)
             if stamped:
-                return self.stamp(mark)
+                return self.stamp(mark, [("X-Mdpreview-File", "{}-{}".format(st.st_dev, st.st_ino))])
             with open(fd, "rb", closefd=False) as f:
                 body = f.read()
         finally:
@@ -508,6 +703,7 @@ def create(port=PORT, mounts=None):
     }
     server.links = links(server.mounts)
     server.index = Index(server.mounts)
+    server.listings = Cache()
     server.hosts = {"{}:{}".format(host, server.server_address[1]) for host in ("127.0.0.1", "localhost")}
     return server
 

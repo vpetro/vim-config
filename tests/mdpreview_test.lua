@@ -8,6 +8,7 @@ vim.fn.mkdir(sandbox .. "/home/notes", "p")
 vim.fn.mkdir(sandbox .. "/home/repo/.local/plans/.drafts", "p")
 vim.fn.mkdir(sandbox .. "/home/.config/mdpreview", "p")
 vim.fn.mkdir(sandbox .. "/elsewhere", "p")
+vim.fn.mkdir(sandbox .. "/moved", "p")
 vim.fn.mkdir(sandbox .. "/config", "p")
 sandbox = uv.fs_realpath(sandbox)
 assert(uv.fs_symlink(config_root, sandbox .. "/config/nvim"))
@@ -30,6 +31,8 @@ local plan = write(sandbox .. "/home/repo/.local/plans/My Plan #1.md", { "# Plan
 local note = write(sandbox .. "/home/notes/note.md", { "# Note" })
 local draft = write(sandbox .. "/home/repo/.local/plans/.drafts/draft.md", { "# Draft" })
 local other = write(sandbox .. "/elsewhere/other.md", { "# Other" })
+local moved = write(sandbox .. "/moved/note.md", { "# Moved" })
+local remount = write(sandbox .. "/remount.json", { vim.json.encode({ mounts = { notes = sandbox .. "/moved" } }) })
 write(sandbox .. "/home/.config/mdpreview/mounts.json", {
   vim.json.encode({ mounts = { plans = { label = "Plans", path = "~/repo/.local/plans" } } }),
 })
@@ -56,6 +59,7 @@ local server = vim.system({ "python3", config_root .. "/pandoc/serve.py", "--por
 assert(vim.wait(10000, function() return port ~= nil end), "server did not start")
 vim.env.MDPREVIEW_PORT = port
 
+local claimed
 local agreeable = uv.new_tcp()
 agreeable:bind("127.0.0.1", 0)
 agreeable:listen(16, function()
@@ -63,7 +67,9 @@ agreeable:listen(16, function()
   agreeable:accept(client)
   client:read_start(function(_, chunk)
     if chunk then
-      client:write("HTTP/1.0 200 OK\r\n\r\n")
+      local stat = claimed and uv.fs_stat(claimed)
+      local field = stat and ("X-Mdpreview-File: %.0f-%.0f\r\n"):format(stat.dev, stat.ino) or ""
+      client:write("HTTP/1.0 200 OK\r\n" .. field .. "\r\n")
     elseif not client:is_closing() then
       client:close()
     end
@@ -111,10 +117,22 @@ test("a modified buffer opens the saved file with a notice", function()
   eq(messages, { "Opened saved file on local preview server; save the buffer to update it." }, "notice")
 end)
 
+test("a server that answers for another file keeps the static preview", function()
+  vim.env.MDPREVIEW_CONFIG = remount
+  local target, saves = preview(moved)
+  vim.env.MDPREVIEW_CONFIG = nil
+  eq({ vim.startswith(target, cache), saves }, { true, 1 }, "mount root changed after the server started")
+  vim.env.MDPREVIEW_PORT = agreeable:getsockname().port
+  target, saves = preview(note)
+  eq({ vim.startswith(target, cache), saves }, { true, 1 }, "listener that answers 200 without naming the file")
+end)
+
 test("hidden paths and files outside the mounts keep the static preview", function()
   vim.env.MDPREVIEW_PORT = agreeable:getsockname().port
-  eq(preview(note), "http://127.0.0.1:" .. vim.env.MDPREVIEW_PORT .. "/notes/note.md", "listener that accepts every path")
+  claimed = note
+  eq(preview(note), "http://127.0.0.1:" .. vim.env.MDPREVIEW_PORT .. "/notes/note.md", "listener that names the file")
   for _, path in ipairs({ draft, other }) do
+    claimed = path
     local target, saves = preview(path)
     eq({ vim.startswith(target, cache), target:match("%.html$"), saves }, { true, ".html", 1 }, path)
     eq(vim.fn.filereadable(target), 1, "rendered " .. path)
