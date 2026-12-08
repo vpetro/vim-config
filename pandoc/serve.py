@@ -338,6 +338,7 @@ def scan(text, front):
 
 
 def review(text):
+    text = text[3:] if text.startswith(b"\xef\xbb\xbf") else text
     return tuple(scan(text, 1) or scan(text, 0))
 
 

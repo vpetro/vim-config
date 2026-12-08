@@ -121,6 +121,7 @@ class ServeTest(unittest.TestCase):
         write(os.path.join(cls.plans, "open <img src=x onerror=alert(1)>.md"), "<!-- PV: first note -->\n", later + 20)
         write(os.path.join(cls.plans, "answered.md"), ANSWERED, later + 10)
         write(os.path.join(cls.plans, "examples.md"), EXAMPLES, later + 5)
+        write(os.path.join(cls.plans, "bom.md"), "\ufeff```markdown\n<!-- PV: example -->\n```\n")
         write(os.path.join(cls.plans, ".hidden.md"), "<!-- PV: hidden -->\n", later + 40)
         write(os.path.join(cls.plans, ".secret", "inside.md"), "<!-- PV: hidden -->\n", later + 40)
         write(os.path.join(cls.plans, "live", "start.md"), "# Start\n")
@@ -242,6 +243,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(pending["plans/followup.md"], ["1", "5"])
         self.assertEqual(pending["plans/open <img src=x onerror=alert(1)>.md"], ["1", "1"])
         self.assertNotIn("plans/answered.md", pending)
+        self.assertNotIn("plans/bom.md", pending)
         self.assertEqual(pending["plans/examples.md"], ["1", "1"])
         self.assertNotIn("notes/doc.md", pending)
         recent = [row[0] for row in self.rows(body, "Recently updated")]
