@@ -1,12 +1,18 @@
+import contextlib
+import html
 import http.client
 import importlib.util
+import io
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -21,8 +27,8 @@ stampfile: https://example.invalid/x
 mounts: field-notes
 ---
 
-See [relative](sub/other.md), [absolute]({notes}/sub/other.md) and
-[file url](file://{reviews}/report.md#top).
+See [relative](sub/other.md), [absolute]({notes}/sub/other.md),
+[file url](file://{reviews}/report.md#top) and [plan]({plans}/followup.md).
 
 - item
   <!-- PV: list note
@@ -44,10 +50,45 @@ flowchart LR
 """
 
 
-def write(path, text):
+FOLLOWUP = """# Follow-up
+
+First paragraph.
+
+<!-- PV: is this right?
+> FABLE: Yes, because of the schedule.
+>> PV: then say so in the text.
+-->
+
+- item
+  <!-- PV: and this one?
+  > FABLE: Fixed.
+  -->
+"""
+
+ANSWERED = """# Answered
+
+Text.
+
+<!-- PV: unclear.
+> FABLE: Reworded.
+-->
+
+<!-- TODO: PV: not a note -->
+
+Write `<!-- PV: inline example -->` or:
+
+```markdown
+<!-- PV: fenced example -->
+```
+"""
+
+
+def write(path, text, mtime=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
+    if mtime:
+        os.utime(path, (mtime, mtime))
 
 
 class ServeTest(unittest.TestCase):
@@ -58,7 +99,23 @@ class ServeTest(unittest.TestCase):
         cls.notes = os.path.join(base, "notes")
         cls.secret = os.path.join(base, "outside", "secret.md")
         reviews = os.path.join(base, "reviews")
-        write(os.path.join(cls.notes, "doc.md"), DOC.format(notes=cls.notes, reviews=reviews))
+        cls.plans = os.path.join(base, "repo", ".local", "plans")
+        later = time.time() + 3600
+        write(os.path.join(cls.plans, "followup.md"), FOLLOWUP, later + 30)
+        write(os.path.join(cls.plans, "open <img src=x onerror=alert(1)>.md"), "<!-- PV: first note -->\n", later + 20)
+        write(os.path.join(cls.plans, "answered.md"), ANSWERED, later + 10)
+        write(os.path.join(cls.plans, ".hidden.md"), "<!-- PV: hidden -->\n", later + 40)
+        write(os.path.join(cls.plans, ".secret", "inside.md"), "<!-- PV: hidden -->\n", later + 40)
+        write(os.path.join(cls.plans, "live", "start.md"), "# Start\n")
+        write(
+            os.path.join(base, ".config", "mdpreview", "mounts.json"),
+            json.dumps({"mounts": {"reviews": reviews, "wiki": {"label": "Wiki", "path": "~/wiki"}}}),
+        )
+        cls.env = mock.patch.dict(os.environ, {"HOME": base})
+        cls.env.start()
+        os.environ.pop("MDPREVIEW_CONFIG", None)
+        os.environ.pop("MDPREVIEW_PORT", None)
+        write(os.path.join(cls.notes, "doc.md"), DOC.format(notes=cls.notes, reviews=reviews, plans=cls.plans))
         write(os.path.join(cls.notes, "sub", "other.md"), "# Other\n")
         write(os.path.join(cls.notes, "page.html"), "<script>window.pwned = 5</script>\n")
         write(os.path.join(cls.notes, ".hidden.md"), "hidden\n")
@@ -67,7 +124,7 @@ class ServeTest(unittest.TestCase):
         write(os.path.join(base, "outside", "secret.md"), "secret\n")
         os.symlink(os.path.join(base, "outside", "secret.md"), os.path.join(cls.notes, "escape.md"))
         os.symlink(os.path.join(base, "outside"), os.path.join(cls.notes, "escape"))
-        cls.server = serve.create(0, {"notes": ("Notes", cls.notes), "reviews": ("Reviews", reviews)})
+        cls.server = serve.create(*serve.options(["--port", "0", "--mount", "plans:Plans <b>=" + cls.plans]))
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
@@ -75,6 +132,7 @@ class ServeTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        cls.env.stop()
         cls.tmp.cleanup()
 
     def get(self, path, headers=None):
@@ -85,8 +143,8 @@ class ServeTest(unittest.TestCase):
         conn.close()
         return res, body
 
-    def test_renders_markdown_without_active_content(self):
-        res, body = self.get("/notes/doc.md")
+    def scripted(self, path):
+        res, body = self.get(path)
         self.assertEqual(res.status, 200)
         policy = res.getheader("Content-Security-Policy")
         nonce = re.search(r"script-src 'nonce-([\w-]+)';", policy).group(1)
@@ -94,6 +152,28 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(len(scripts), 4)
         for tag in scripts:
             self.assertIn('nonce="{}"'.format(nonce), tag)
+        return body
+
+    def stamp(self, path, previous=None):
+        deadline = time.monotonic() + 5
+        while True:
+            res, body = self.get(path)
+            self.assertEqual(res.status, 200)
+            mark = re.fullmatch(r'window\.__mdvStamp = "([\w-]+)";\n', body).group(1)
+            if mark != previous or time.monotonic() > deadline:
+                self.assertNotEqual(mark, previous, path)
+                return mark
+            time.sleep(0.05)
+
+    def rows(self, body, heading):
+        section = body.split(">{}</h2>".format(heading))[1].split("<h2")[0]
+        return [
+            [" ".join(html.unescape(re.sub(r"<[^>]+>", "", cell)).split()) for cell in re.findall(r"(?s)<td[^>]*>(.*?)</td>", row)]
+            for row in re.findall(r"(?s)<tr[^>]*>(.*?)</tr>", section.partition("<tbody>")[2])
+        ]
+
+    def test_renders_markdown_without_active_content(self):
+        body = self.scripted("/notes/doc.md")
         self.assertNotIn("pwned = 2", body)
         self.assertNotIn("example.invalid/x", body)
         self.assertIn("&lt;script&gt;window.pwned = 1", body)
@@ -104,12 +184,98 @@ class ServeTest(unittest.TestCase):
         self.assertIn('href="sub/other.md"', body)
         self.assertIn('href="/notes/sub/other.md"', body)
         self.assertIn('href="/reviews/report.md#top"', body)
+        self.assertIn('href="/plans/followup.md"', body)
+
+    def test_reads_mounts_from_the_config_file_and_flags(self):
+        mounts = self.server.mounts
+        self.assertEqual(list(mounts), ["notes", "reviews", "wiki", "plans"])
+        self.assertEqual(mounts["notes"], ("Notes", self.notes))
+        self.assertEqual(mounts["reviews"], ("reviews", os.path.join(os.path.dirname(self.notes), "reviews")))
+        self.assertEqual(mounts["wiki"], ("Wiki", os.path.join(os.path.dirname(self.notes), "wiki")))
+        self.assertEqual(mounts["plans"], ("Plans <b>", self.plans))
+        self.assertEqual(self.get("/plans/followup.md")[0].status, 200)
+        self.assertEqual(self.get("/wiki/")[0].status, 404)
+        other = os.path.join(os.path.dirname(self.notes), "other.json")
+        write(other, json.dumps({"port": 9001, "mounts": {"wiki": "/srv/wiki"}}))
+        port, mounts = serve.options(["--config", other, "--mount", "wiki=/srv/other"])
+        self.assertEqual((port, mounts["wiki"], "plans" in mounts), (9001, ("wiki", "/srv/other"), False))
+        with mock.patch.dict(os.environ, {"MDPREVIEW_CONFIG": other, "MDPREVIEW_PORT": "9002"}):
+            self.assertEqual(serve.options([])[0], 9002)
+            self.assertEqual(serve.options(["--port", "9003"]), (9003, dict(mounts, wiki=("wiki", "/srv/wiki"))))
+        write(other, json.dumps({"mounts": {".git": "/srv/wiki"}}))
+        for args in (
+            ["--config", other],
+            ["--config", other + ".missing"],
+            ["--mount", "-=/srv/wiki"],
+            ["--mount", ".local=/srv/wiki"],
+            ["--mount", "a/b=/srv/wiki"],
+            ["--mount", "wiki"],
+        ):
+            with self.assertRaises(SystemExit, msg=args), contextlib.redirect_stderr(io.StringIO()):
+                serve.options(args)
+
+    def test_home_lists_pending_threads_and_recent_files(self):
+        body = self.scripted("/")
+        self.assertIn("<title>Markdown server</title>", body)
+        pending = {row[0]: row[1:3] for row in self.rows(body, "Pending review notes")}
+        self.assertEqual(pending["plans/followup.md"], ["1", "5"])
+        self.assertEqual(pending["plans/open <img src=x onerror=alert(1)>.md"], ["1", "1"])
+        self.assertNotIn("plans/answered.md", pending)
+        self.assertNotIn("notes/doc.md", pending)
+        recent = [row[0] for row in self.rows(body, "Recently updated")]
+        self.assertEqual(
+            recent[:3], ["plans/followup.md", "plans/open <img src=x onerror=alert(1)>.md", "plans/answered.md"]
+        )
+        self.assertIn("notes/sub/other.md", recent)
+        self.assertIn('href="./plans/open%20%3Cimg%20src%3Dx%20onerror%3Dalert%281%29%3E.md"', body)
+        self.assertEqual(
+            re.findall(r'<li><a href="([^"]*)"', body.split(">Mounts</h2>")[1]),
+            ["./notes/", "./reviews/", "./plans/"],
+        )
+        main = body.split("<main>")[1].split("</main>")[0]
+        for text in ("<img", "<b>", "hidden", "secret", "escape", "wiki"):
+            self.assertNotIn(text, main)
+        self.assertIn("Plans &lt;b&gt;", main)
+        folder = self.scripted("/plans/")
+        self.assertIn("<title>Plans &lt;b&gt;</title>", folder)
+        for text in ("<img", "<b>", "hidden", "secret"):
+            self.assertNotIn(text, folder.split("<main>")[1].split("</main>")[0])
+
+    def test_home_and_directory_stamps_follow_changes_without_rendering(self):
+        path = os.path.join(self.plans, "live", "topic.md")
+        with mock.patch.object(serve.subprocess, "run", side_effect=AssertionError) as run:
+            home = self.stamp("/-/stamp/")
+            folder = self.stamp("/-/stamp/plans/live")
+            write(path, "# Topic\n")
+            home = self.stamp("/-/stamp/", home)
+            folder = self.stamp("/-/stamp/plans/live", folder)
+            write(path, "# Topic\n\nText.\n\n<!-- PV: why? -->\n")
+            home = self.stamp("/-/stamp/", home)
+            folder = self.stamp("/-/stamp/plans/live", folder)
+            self.assertFalse(run.called)
+        body = self.get("/")[1]
+        self.assertIn('var current = "{}";'.format(home), body)
+        self.assertIn('s.src = "/-/stamp/?t="', body)
+        self.assertIn(["plans/live/topic.md", "1", "1"], [row[:3] for row in self.rows(body, "Pending review notes")])
+        body = self.get("/plans/live/")[1]
+        self.assertIn('var current = "{}";'.format(folder), body)
+        self.assertIn('s.src = "/-/stamp/plans/live?t="', body)
+        write(path, "# Topic\n\nText.\n\n<!-- PV: why?\n> FABLE: Because.\n-->\n")
+        self.stamp("/-/stamp/", home)
+        self.assertNotIn("plans/live/topic.md", [row[0] for row in self.rows(self.get("/")[1], "Pending review notes")])
 
     def test_rejects_requests_outside_the_mounts(self):
-        self.assertEqual(self.get("/notes/doc.md", {"Host": "example.com"})[0].status, 403)
         cross = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors"}
-        self.assertEqual(self.get("/-/stamp/notes/doc.md", cross)[0].status, 403)
+        for path in ("/notes/doc.md", "/", "/-/stamp/", "/-/stamp/plans/live"):
+            self.assertEqual(self.get(path, {"Host": "example.com"})[0].status, 403, path)
+        for path in ("/-/stamp/notes/doc.md", "/-/stamp/", "/-/stamp/plans/live"):
+            self.assertEqual(self.get(path, cross)[0].status, 403, path)
         for path in (
+            "/plans/.hidden.md",
+            "/plans/.secret/inside.md",
+            "/-/stamp/plans/.secret",
+            "/-/stamp/notes/escape",
+            "/-/stamp/outside",
             "/notes/../outside/secret.md",
             "/notes/%2e%2e/outside/secret.md",
             "/notes/..%2Foutside%2Fsecret.md",

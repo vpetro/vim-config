@@ -9,6 +9,9 @@ file current when you change a rule it describes.
 ## Pipeline
 
 1. `init.lua`, the `mdpreview` block. `:MarkdownPreview` / `<leader>mp` calls
+   `mdpreview.open`. When the file is inside a server mount and the local
+   server answers for it, `open` opens the server URL and stops; see
+   "Neovim opens the server URL". Otherwise it calls
    `render(bufnr, vim.ui.open)`. `render` calls the shared `pandoc()` helper,
    which pipes the buffer lines to pandoc on stdin and passes:
    `--from pandoc/reader.lua --to html5 --standalone
@@ -23,7 +26,7 @@ file current when you change a rule it describes.
    item, so the comment stays in the item, and then calls
    `pandoc.read(text, "gfm")`. Both callers use this reader. After a
    successful editor render, `render` writes `<same>.stamp.js` containing
-   `window.__mdvStamp = "<stamp>";`, after the HTML exists. The first call also
+   `window.__mdvStamp = "<stamp>";`, after the HTML exists. This path also
    registers a buffer-local `BufWritePost` autocmd that calls `render(bufnr)`
    with no opener.
    `:MarkdownPdf [path]` calls `mdpreview.pdf`, which renders the same way to
@@ -100,9 +103,10 @@ section.
 
 `serve.py` renders files on disk through the shared reader, filter and
 template. It serves `~/notes` at `/notes/` and
-`~/.local/state/pi-pr-review` at `/reviews/`. It runs Pandoc per request
-without a cache. Keep it local and read-only. Network exposure, editing and
-automatic login startup require a separate request.
+`~/.local/state/pi-pr-review` at `/reviews/`, plus the mounts added in
+local configuration. It runs Pandoc per request without a cache. Keep it
+local and read-only. Network exposure and editing require a separate
+request.
 
 The caller selects HTTP rendering with `--variable mounts=<json>`.
 The JSON lists URL prefixes and their filesystem roots. The filter reads
@@ -119,7 +123,8 @@ The server provides Mermaid at `/-/mermaid.min.js` and reload stamps at
 `/-/stamp/<mount>/<path>`. The stamp combines modification time in
 nanoseconds and file size. Read it before the contents: an edit during
 rendering should trigger another reload, not leave stale HTML in the tab.
-Directory pages use the template but have no reload poller.
+The home page and directory pages use the same poller with their own
+stamps; see "Home page, directory pages and their stamps".
 
 Treat document content as untrusted, including review reports that quote
 pull requests. Preserve these boundaries:
@@ -159,6 +164,186 @@ pull requests. Preserve these boundaries:
 - Serve other files as plain text or a recognized image type. Retain
   `nosniff` and the sandbox policy so opening HTML or SVG directly cannot
   execute scripts in the viewer's origin.
+
+#### Mounts
+
+A mount is a URL name, a label and a directory. This repository is public.
+The two built-in mounts are the only paths it names; work and project paths
+belong in the local mounts file or on the command line, never in code,
+tests or docs.
+
+The mount table is built from three sources. A later source replaces an
+earlier mount with the same name:
+
+1. `MOUNTS` in `serve.py`.
+2. The mounts file: `--config <path>`, else `MDPREVIEW_CONFIG`, else
+   `~/.config/mdpreview/mounts.json`. A missing default file is ignored.
+   A missing file named by the flag or the variable, unreadable JSON, a
+   wrong shape, or an invalid entry stops startup with a message. A
+   skipped entry would look the same as a missing directory, so the
+   server fails instead.
+3. `--mount name=path` or `--mount name:label=path`, repeatable.
+
+The file is a JSON object. A mount value is a path, or an object with
+`path` and an optional `label`. The label defaults to the name.
+
+```json
+{
+  "port": 8765,
+  "mounts": {
+    "plans": "~/code/project/.local/plans",
+    "wiki": { "label": "Project wiki", "path": "~/code/project-wiki" }
+  }
+}
+```
+
+The port is `--port`, else `MDPREVIEW_PORT`, else `port` in the file, else
+8765.
+
+A mount name follows the path-segment rule (`plain()`) and cannot be `-`,
+the prefix of the server's own URLs (`/-/stamp/`, `/-/mermaid.min.js`).
+Paths in the file must be absolute or start with `~`. A relative `--mount`
+path resolves against the working directory.
+
+The hidden-name rule applies to segments below the mount root, not to the
+root's own path. `~/project/.local/plans` is a valid root; a `.drafts`
+directory inside it is not served. `locate()` opens the resolved root by
+path and applies `plain()` only to the parts relative to it.
+
+A mount whose directory does not exist does not stop the server. Its URLs
+return 404 and the home page omits it until the directory appears.
+
+`links()` builds the `mounts` variable from the same table, so absolute
+local links resolve across every configured mount. `init.lua` has its own
+copy of the built-in list (`defaults`); change both together.
+
+#### Home page, directory pages and their stamps
+
+`/` lists the documents with pending review threads, the 30 most recently
+modified Markdown files, and the mounts whose directories exist. `Index`
+produces all three from one scan shared by every request.
+
+The scan walks each mount by descriptor: `scandir` on the open directory,
+children opened relative to it with `O_NOFOLLOW`. It skips hidden names
+and every symlink. A symlink that stays inside the mount points at a file
+the walk reaches by its real path, so the lists lose nothing; skipping
+symlinks removes cycles and a `realpath` call per entry. Directory pages
+still list in-mount symlinks through `locate()`.
+
+Bounds:
+
+- 20,000 directory entries per mount and 24 levels. Entries are visited
+  in sorted order, so a truncated walk returns the same subset each time.
+  An unstable subset would change the stamp on every poll and reload the
+  tab in a loop.
+- Note counts are cached per file by modification time and size. Only
+  changed files are read again. Files over 4 MB are listed but not
+  parsed.
+- A scan result is reused for at least 0.5 seconds and for 20 times the
+  duration of the scan that produced it. Polling therefore costs at most
+  about 5% of one core for any tree size. A warm scan of 5,000 files took
+  25 ms on the development Mac; the first scan, which reads every file,
+  took 0.8 s.
+
+Stamps:
+
+- `/-/stamp/` is a hash of what the home page shows: the mounts, the
+  pending rows and the recent rows. A change that does not alter the
+  page does not reload it.
+- `/-/stamp/<mount>/<dir>` is a hash of the directory page's entries with
+  each listed file's modification time and size.
+- `/-/stamp/<mount>/<file>` is unchanged.
+
+A stamp request never runs Pandoc. The home page and `/-/stamp/` read the
+same cached scan, and a directory page computes its stamp from the entries
+it renders, so a page always embeds the stamp of the data it shows.
+
+The home and directory pages are HTML built in Python and parsed by
+pandoc's `html` reader. Escape text with `html.escape` and URLs with
+`quote`. Keep the links relative (`./<mount>/...`): the filter rewrites
+absolute local paths that fall inside a mount root (`mounted()`), and a
+relative link cannot match. Names reach `quote` as bytes (`os.fsencode`)
+so a name that is not valid UTF-8 cannot raise during a scan. The stamp
+values are hex digests because the template inserts them into a script
+unescaped.
+
+#### Pending review detection
+
+The index does not run Pandoc, so `review()` in `serve.py` repeats the
+note rules of `pv.lua` on the raw bytes. Keep the two in step: the tag
+pattern, the eight-letter limit, the `markers` denylist and the `>` depth
+markers (see "Review note rules").
+
+`comments()` collects HTML comments line by line. It skips fenced code
+blocks and inline code spans within one line, because documents that
+describe the convention quote notes in both. It does not recognize
+indented code blocks or code spans that cross lines; a quoted note there
+is counted. The scanner is linear in the file size. A regular expression
+with lazy matching was rejected: document content is untrusted, the scan
+holds the index lock, and a crafted file could hold it for minutes.
+
+A comment is a thread when its first non-blank line has a tag. Every later
+tag line is a message, whatever its depth. The thread is pending when its
+last message is tagged `PV`: an unanswered root, or a `PV` reply after
+someone else's. The `Notes` column is the number of messages, the same
+count the document toolbar shows.
+
+The rule reads a thread as flat. In a thread with two branches, a `PV`
+reply inside the first branch stops being pending once anyone posts in
+the second. The tree rule (pending when a `PV` message has no replies) was
+rejected because a flat thread, where everyone uses one `>`, would stay
+pending after it was answered.
+
+#### Neovim opens the server URL
+
+`mdpreview.open` resolves the buffer's file with `fs_realpath` and picks
+the mount with the longest root that contains it without a hidden segment
+below that root. The mount table is `defaults` plus the mounts file
+(`MDPREVIEW_CONFIG` or the default path). The port is `MDPREVIEW_PORT`,
+else `port` in the file, else 8765. Neovim cannot see flags passed to
+`serve.py`; a mount that should route from the editor has to be in the
+file.
+
+It then requests `/-/stamp/<mount>/<path>` from `127.0.0.1:<port>` on a
+`vim.uv` TCP handle with a 500 ms limit. On a 200 it opens
+`http://127.0.0.1:<port>/<mount>/<path>`. A bare connect was not enough:
+the request also fails when another program has the port, or when the
+running server started before the mount was added to the file. Both cases
+should get the static preview, not a 404 page.
+
+A server-backed preview registers no `BufWritePost` autocmd, because the
+server reloads the tab when the file changes. It also clears the autocmd
+of an earlier static preview of the same buffer. The server shows the
+file on disk, so a modified buffer gets a notification that the tab shows
+the saved file.
+
+Everything else keeps the `file://` preview and its `BufWritePost` render:
+unnamed and special buffers, files not named `.md` or `.markdown`, files
+that do not exist on disk, files outside every mount, hidden segments
+below the mount root, and a failed request. `:MarkdownPdf` never uses the
+server.
+
+#### Running under launchd
+
+`local.mdpreview.plist` is an example LaunchAgent. It contains no user
+paths: `/bin/sh` expands `$HOME`, runs `~/.config/nvim/pandoc/serve.py`
+and appends its output to `~/Library/Logs/mdpreview.log`. launchd does not
+read the shell profile, so the plist sets `PATH` for `python3` and
+`pandoc`; change it if they are installed elsewhere. `KeepAlive` restarts
+the server when it exits, so a configuration error repeats in the log
+about every ten seconds until the file is fixed.
+
+```sh
+cp ~/.config/nvim/pandoc/local.mdpreview.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.mdpreview.plist
+launchctl kickstart -k gui/$(id -u)/local.mdpreview
+launchctl bootout gui/$(id -u)/local.mdpreview
+```
+
+The first two commands install and start it, the third restarts it, and
+the last stops and unloads it. The server reads the mounts file only at
+startup; restart it after editing the file. Installing the agent changes
+the user's machine. Do not do it as part of an edit to this directory.
 
 ### Viewport-responsive screen width
 
@@ -548,16 +733,25 @@ comment, a fresh root note.
 After changing `serve.py`, or anything in `pv.lua`, `reader.lua`, or the
 template that the server relies on, run its tests. They start the server on
 a free port with temporary directories and cover rendering, the request
-boundary, and changes on disk:
+boundary, mount configuration, the home page, and changes on disk:
 
 ```sh
 python3 ~/code/petro/vim-config/tests/serve_test.py
 ```
 
+After changing the server routing in `init.lua`, run its headless check.
+It loads the `mdpreview` block from `init.lua`, starts `serve.py` on a
+free port, and uses a temporary `HOME`, config and cache:
+
+```sh
+nvim --clean --headless -l ~/code/petro/vim-config/tests/mdpreview_test.lua
+```
+
 The tests cannot run a browser. After a change to the page policy, the
 nonce, or the poller, also load a page with a diagram and a thread in
 Chrome, check the console for policy violations, and edit the file to see
-the tab reload.
+the tab reload. Do the same for `/` and a directory page: add a file and
+see one reload, then no further reloads while nothing changes.
 
 Check the parser directly when touching `parse_thread`:
 

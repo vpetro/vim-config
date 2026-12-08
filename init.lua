@@ -601,6 +601,7 @@ do
   local outdir = vim.fn.stdpath("cache") .. "/mdpreview"
   local group = vim.api.nvim_create_augroup("mdpreview", {})
   local renders = 0
+  local defaults = { notes = "~/notes", reviews = "~/.local/state/pi-pr-review" }
 
   local function paths(bufnr)
     local src = vim.api.nvim_buf_get_name(bufnr)
@@ -701,9 +702,112 @@ do
     end)
   end
 
-  function mdpreview.open()
-    local bufnr = vim.api.nvim_get_current_buf()
-    vim.api.nvim_clear_autocmds({ group = group, buffer = bufnr })
+  local function home(path)
+    if path == "~" or path:sub(1, 2) == "~/" then
+      return vim.uv.os_homedir() .. path:sub(2)
+    end
+    return path
+  end
+
+  local function settings()
+    local mounts = vim.deepcopy(defaults)
+    local port = 8765
+    local file = vim.env.MDPREVIEW_CONFIG
+    if not file or file == "" then
+      file = "~/.config/mdpreview/mounts.json"
+    end
+    local ok, data = pcall(function()
+      return vim.json.decode(table.concat(vim.fn.readfile(home(file)), "\n"), { luanil = { object = true, array = true } })
+    end)
+    if ok and type(data) == "table" then
+      if type(data.mounts) == "table" then
+        for name, entry in pairs(data.mounts) do
+          local path = type(entry) == "table" and entry.path or entry
+          if type(name) == "string" and type(path) == "string" then
+            mounts[name] = path
+          end
+        end
+      end
+      port = tonumber(data.port) or port
+    end
+    return mounts, tonumber(vim.env.MDPREVIEW_PORT) or port
+  end
+
+  local function plain(name)
+    return name ~= "" and name:sub(1, 1) ~= "." and not name:find("[/%z]")
+  end
+
+  local function encode(name)
+    return (name:gsub("[^%w%-._~]", function(c)
+      return ("%%%02X"):format(c:byte())
+    end))
+  end
+
+  local function served(bufnr)
+    local src = vim.api.nvim_buf_get_name(bufnr)
+    local real = vim.bo[bufnr].buftype == "" and src ~= "" and vim.uv.fs_realpath(src)
+    if not real or not (real:lower():match("%.md$") or real:lower():match("%.markdown$")) then
+      return nil
+    end
+    local mounts, port = settings()
+    if port < 1 or port > 65535 or port % 1 ~= 0 then
+      return nil
+    end
+    local names = vim.tbl_keys(mounts)
+    table.sort(names)
+    local depth, found = 0, nil
+    for _, name in ipairs(names) do
+      local root = vim.uv.fs_realpath(home(mounts[name]))
+      if root and plain(name) and name ~= "-" and #root > depth and real:sub(1, #root + 1) == root .. "/" then
+        local parts = vim.split(real:sub(#root + 2), "/", { plain = true })
+        local visible = true
+        for i, part in ipairs(parts) do
+          visible = visible and plain(part)
+          parts[i] = encode(part)
+        end
+        if visible then
+          depth, found = #root, "/" .. encode(name) .. "/" .. table.concat(parts, "/")
+        end
+      end
+    end
+    if found then
+      return port, found
+    end
+  end
+
+  local function probe(port, path, on_done)
+    local tcp = vim.uv.new_tcp()
+    local timer = vim.uv.new_timer()
+    local head = ""
+    local function finish(ok)
+      if tcp:is_closing() then
+        return
+      end
+      timer:stop()
+      timer:close()
+      tcp:close()
+      vim.schedule(function()
+        on_done(ok)
+      end)
+    end
+    timer:start(500, 0, function()
+      finish(false)
+    end)
+    tcp:connect("127.0.0.1", port, function(err)
+      if err then
+        return finish(false)
+      end
+      tcp:write(("GET /-/stamp%s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n\r\n"):format(path, port))
+      tcp:read_start(function(failed, chunk)
+        head = head .. (chunk or "")
+        if failed or not chunk or #head >= 12 then
+          finish(head:match("^HTTP/%d%.%d 200") ~= nil)
+        end
+      end)
+    end)
+  end
+
+  local function static(bufnr)
     vim.api.nvim_create_autocmd("BufWritePost", {
       group = group,
       buffer = bufnr,
@@ -712,6 +816,27 @@ do
       end,
     })
     render(bufnr, vim.ui.open)
+  end
+
+  function mdpreview.open()
+    local bufnr = vim.api.nvim_get_current_buf()
+    vim.api.nvim_clear_autocmds({ group = group, buffer = bufnr })
+    local port, path = served(bufnr)
+    if not port then
+      return static(bufnr)
+    end
+    probe(port, path, function(ok)
+      if not vim.api.nvim_buf_is_valid(bufnr) then
+        return
+      end
+      if not ok then
+        return static(bufnr)
+      end
+      vim.ui.open(("http://127.0.0.1:%d%s"):format(port, path))
+      if vim.bo[bufnr].modified then
+        vim.notify("Opened saved file on local preview server; save the buffer to update it.")
+      end
+    end)
   end
 end
 

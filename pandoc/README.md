@@ -40,24 +40,37 @@ Run:
 python3 ~/.config/nvim/pandoc/serve.py
 ```
 
-Open [Notes](http://127.0.0.1:8765/notes/) or
-[Review reports](http://127.0.0.1:8765/reviews/). Each document has its own
-URL, so you can keep several documents open in separate tabs. Open document
-tabs refresh when their files change on disk. Reload a directory page to see
-new files. Neovim does not need to be open.
+Open [the server home page](http://127.0.0.1:8765/), [Notes](http://127.0.0.1:8765/notes/), or [Review reports](http://127.0.0.1:8765/reviews/). Each document has its own URL, so you can keep several documents open in separate tabs. Open document tabs, directory pages, and the home page refresh automatically when files are added or edited on disk. Neovim does not need to be open.
 
-The server uses the same Pandoc template, diagrams and review threads as the
-editor preview. It binds to localhost and serves `~/notes` and
-`~/.local/state/pi-pr-review`. Hidden files and paths outside these roots
-are not served. Directory pages list folders and Markdown files; links can
-also open local images and plain-text files.
+The home page lists documents with pending `PV:` review threads, recently updated Markdown files across all configured mounts, and the mount roots.
 
-For safety, the server displays embedded HTML as text and blocks remote
-images. Use Markdown syntax for images and links. These restrictions do not
-change the editor preview.
+The server uses the same Pandoc template, diagrams, and review threads as the editor preview. It binds to localhost and serves `~/notes` and `~/.local/state/pi-pr-review` by default. You can add extra read-only mounts in `~/.config/mdpreview/mounts.json` (or with `--config` and `--mount name=path`). Hidden files and paths outside configured mounts are not served. Directory pages list folders and Markdown files; links can also open local images and plain-text files.
 
-Stop the server with Ctrl-C. It does not start automatically at login.
-Use `--port 8766` to choose a different port.
+When the server is running, `<leader>mp` (`:MarkdownPreview`) in Neovim opens the localhost URL for any file inside a configured mount so both Neovim saves and edits made outside Neovim refresh the same browser tab. Files outside configured mounts, or previews opened while the server is stopped, keep using the standalone `file://` preview.
+
+For safety, the server displays embedded HTML as text and blocks remote images. Use Markdown syntax for images and links. These restrictions do not change the editor preview.
+
+Stop the server with Ctrl-C, or run it under `launchd` so it stays up across logins. Use `--port 8766` to choose a different port.
+
+The mounts file is a JSON object. Each mount is a path, or a label and a path:
+
+```json
+{
+  "port": 8765,
+  "mounts": {
+    "plans": "~/code/project/.local/plans",
+    "wiki": { "label": "Project wiki", "path": "~/code/project-wiki" }
+  }
+}
+```
+
+| Setting | Effect |
+|---|---|
+| `--mount name=path`, `--mount name:label=path` | adds a mount for this run; repeatable |
+| `--config path`, `MDPREVIEW_CONFIG` | reads another mounts file |
+| `--port number`, `MDPREVIEW_PORT`, `port` in the file | sets the port, in that order of precedence |
+
+Neovim reads the mounts file and the two environment variables, not the server's flags. [The example LaunchAgent](local.mdpreview.plist) starts the server at login.
 
 ## Contents
 
@@ -235,6 +248,7 @@ under its Apache-2.0 option.
 | `preview.html` | pandoc template: palettes, layout, toolbar, Mermaid setup, link icons, reload poller |
 | `reader.lua` | shared Markdown reader that preserves review comments inside list items |
 | `serve.py` | localhost directory browser and Markdown server |
+| `local.mdpreview.plist` | example `launchd` agent that runs `serve.py` at login |
 | `pv.lua` | pandoc Lua filter: review notes and threads, Mermaid fences, image paths, link service tags |
 | `mermaid.min.js` | vendored Mermaid |
 | `sample.md` | fixture that exercises every feature; open it after changing the template |

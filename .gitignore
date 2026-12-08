@@ -2,3 +2,4 @@
 .netrwhist
 .mentat/
 /.local/
+__pycache__/
