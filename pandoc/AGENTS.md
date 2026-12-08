@@ -245,17 +245,25 @@ Bounds:
   truncated in directory order, which does not change while the
   directory is unchanged, so the subset and the stamp stay the same
   between polls. Subdirectories are not opened once the budget is spent.
-- A directory page and its stamp read at most 20,000 entries of that
-  directory, with the same truncation.
+- A directory page lists every eligible entry, whatever the size of the
+  directory. It is read once per page load, as before the stamps
+  existed. Only the stamp poll is bounded: `/-/stamp/<mount>/<dir>`
+  reads the first 20,000 entries `scandir` returns and hashes the
+  eligible ones among them. The page computes the same hash from the
+  first 20,000 entries of its own full read, so the two agree while the
+  directory is unchanged. A change to an entry beyond the first 20,000
+  does not reload the tab. Do not cap the page to make the two agree: a
+  capped page drops files with no sign that it did.
 - Note counts are cached per file by modification time and size. Only
   changed files are read again. Files over 4 MB are listed but not
   parsed.
 - `Cache` holds a scan result for at least 0.5 seconds and for 20 times
   the duration of the scan that produced it. The index has one entry;
-  directory listings have one per directory, keyed by mount, device and
-  inode, and the table is emptied when it reaches 64 directories. Polling therefore costs at
-  most about 5% of one core per polled page for any tree size. A request
-  that finds a fresh entry does no directory reads beyond `locate()`.
+  directory stamps have one per directory, keyed by mount, device and
+  inode, and the table is emptied when it reaches 64 directories.
+  Polling therefore costs at most about 5% of one core per polled page
+  for any tree size. A stamp request that finds a fresh entry does no
+  directory reads beyond `locate()`.
 - Measured on the development Mac: a warm index scan of 5,000 files took
   25 ms and the first scan, which reads every file, 0.8 s. The stamp of
   a directory with 60,000 files took 50 ms to compute and 4 ms from the
@@ -266,18 +274,20 @@ Stamps:
 - `/-/stamp/` is a hash of what the home page shows: the mounts, the
   pending rows and the recent rows. A change that does not alter the
   page does not reload it.
-- `/-/stamp/<mount>/<dir>` is a hash of the directory page's entries with
-  each listed file's modification time and size.
+- `/-/stamp/<mount>/<dir>` is a hash of the directory's entries with
+  each listed file's modification time and size, over the bounded read
+  described above.
 - `/-/stamp/<mount>/<file>` has the same body as before. Its response
   also has an `X-Mdpreview-File: <device>-<inode>` header, taken from the
   descriptor the server opened. Neovim uses it; see "Neovim opens the
   server URL". Do not put a filesystem path in any response.
 
 A stamp request never runs Pandoc. The home page and `/-/stamp/` read the
-same cached scan, and a directory page and its stamp read the same cached
-listing, so a page always embeds the stamp of the data it shows. A page
-opened within the hold time of an earlier scan can show that scan; the
-next poll reloads it.
+same cached scan, so the page embeds the stamp of the data it shows; a
+home page opened within the hold time of an earlier scan can show that
+scan, and the next poll reloads it. A directory page reads the directory
+itself and stores the stamp it embeds in the cache, so the next polls
+return the same value.
 
 The home and directory pages are HTML built in Python and parsed by
 pandoc's `html` reader. Escape text with `html.escape` and URLs with
@@ -296,13 +306,19 @@ pattern, the eight-letter limit, the `markers` denylist and the `>` depth
 markers (see "Review note rules").
 
 Documents that describe the convention quote notes in code, and a quoted
-note must not be counted. `comments()` therefore follows the same two
-steps as the renderer:
+note must not be counted. `scan()` therefore follows the same two steps
+as the renderer:
 
-1. `reindent()` is a port of `indent_comments` in `reader.lua`. The
-   padding it adds can move a line into a paragraph or a list item, so
-   the scan has to apply it first. Change the two together.
-2. A line scanner follows the block structure that decides where
+1. The first part of its line loop is a port of `indent_comments` in
+   `reader.lua`. The padding that function adds can move a line into a
+   paragraph or a list item, so the scan has to apply it. Change the two
+   together. The port does not build the padded lines: it records where
+   the padded range ends and how many columns the padding adds, and adds
+   that to the column of each line in the range. It measures indentation
+   in columns, with tabs at stops of four, where `reader.lua` counts
+   characters: Pandoc replaces tabs with spaces and removes carriage
+   returns before a reader sees the text.
+2. The rest of the loop follows the block structure that decides where
    CommonMark sees a comment: block quotes, list items and their content
    columns, fenced and indented code blocks, HTML blocks, thematic breaks
    and setext underlines, headings, and paragraphs with lazy continuation
@@ -330,10 +346,22 @@ with `review()`. The version committed with the scanner agreed with
 Pandoc 3.14 on 5,000 generated documents and on `sample.md`,
 `README.md` and this file. The generator is not in the repository.
 
-The scanner is linear in the file size. A regular expression with lazy
-matching was rejected: document content is untrusted, the scan holds the
-index lock, and a crafted file could hold it for minutes. List nesting is
-capped at 32 levels for the same reason.
+The scanner is linear in the file size, in time and in memory. A regular
+expression with lazy matching was rejected: document content is
+untrusted, the scan holds the index lock, and a crafted file could hold
+it for minutes. List and quote nesting are capped at 32 levels for the
+same reason.
+
+Memory stays within a small multiple of the 4 MB input limit. The scan
+reads one line at a time from the file's bytes and never holds a list of
+lines. A paragraph is collected in one buffer. A thread is three values
+(message count, last tag, whether the first line had a tag), updated as
+its lines pass, not a list of its lines. The positions of backtick runs
+in a paragraph are held in arrays of machine integers. Padding is a
+column number, as described above: copying an indentation of n bytes onto
+m lines would cost n times m, which a file within the limit can make
+many gigabytes. Crafted 4 MB inputs peaked at about 17 MB, four times
+the input, and took at most 2.2 s on the development Mac.
 
 A comment is a thread when its first non-blank line has a tag. Every later
 tag line is a message, whatever its depth. The thread is pending when its

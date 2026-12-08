@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import array
 import bisect
 import hashlib
 import html
@@ -112,10 +113,40 @@ def marker(rest, col):
     return (col,) + margin(rest, col)
 
 
-def spans(text, found):
+def rows(text, start, stop):
+    while True:
+        end = text.find(b"\n", start, stop)
+        if end < 0:
+            yield start, text[start:stop]
+            return
+        yield start, text[start:end]
+        start = end + 1
+
+
+def feed(thread, line):
+    if thread[2] or (not thread[0] and not line.strip()):
+        return
+    tagged = TAG.match(line)
+    tag = tagged.group(1) if tagged else b""
+    if 0 < len(tag) <= 8 and tag not in MARKERS:
+        thread[0] += 1
+        thread[1] = tag
+    elif not thread[0]:
+        thread[2] = True
+
+
+def done(thread, tally):
+    if thread[0]:
+        tally[0] += thread[1] == b"PV"
+        tally[1] += thread[0]
+
+
+def spans(text, tally):
+    if b"<!--" not in text:
+        return
     runs = {}
     for run in RUN.finditer(text):
-        runs.setdefault(run.end() - run.start(), []).append(run.start())
+        runs.setdefault(run.end() - run.start(), array.array("I")).append(run.start())
     at = 0
     while True:
         token = TOKEN.search(text, at)
@@ -128,7 +159,10 @@ def spans(text, found):
             end = text.find(b"-->", at)
             if end < 0:
                 return
-            found.append(text[at:end].split(b"\n"))
+            thread = [0, b"", False]
+            for _, line in rows(text, at, end):
+                feed(thread, line)
+            done(thread, tally)
             at = end + 3
         elif token.group().startswith(b"`"):
             same = runs.get(at - token.start(), ())
@@ -137,50 +171,15 @@ def spans(text, found):
                 at = same[after] + at - token.start()
 
 
-def reindent(lines):
-    closing, last = [len(lines)] * (len(lines) + 1), len(lines)
-    for n in range(len(lines) - 1, -1, -1):
-        if b"-->" in lines[n]:
-            last = n
-        closing[n] = last
-    fence = None
-    n = 0
-    while n < len(lines):
-        line = lines[n]
-        run = PLAIN.match(line)
-        if fence:
-            if run and run.group(1).startswith(fence) and not line.strip().strip(b"`~"):
-                fence = None
-        elif run:
-            fence = run.group(1)
-        elif line.lstrip().startswith(b"<!--") and b"-->" not in line and closing[n + 1] < len(lines):
-            indent = line[:len(line) - len(line.lstrip())]
-            least = len(indent)
-            for k in range(n + 1, closing[n + 1] + 1):
-                if lines[k].strip():
-                    least = min(least, len(lines[k]) - len(lines[k].lstrip()))
-            for k in range(n + 1, closing[n + 1] + 1):
-                if lines[k].strip():
-                    lines[k] = indent[:len(indent) - least] + lines[k]
-            n = closing[n + 1]
-        n += 1
-    return lines
-
-
-def comments(text):
-    found, para, offsets = [], [], []
-    note = fence = html = bare = None
-    quoted = inside = 0
-    lines = reindent(text.split(b"\n"))
-    if lines[0].rstrip() == b"---" and len(lines) > 1 and lines[1].strip():
-        for n in range(1, len(lines)):
-            if lines[n].rstrip() in (b"---", b"..."):
-                del lines[:n + 1]
-                break
+def scan(text, front):
+    tally, para, offsets = [0, 0], bytearray(), []
+    note = fence = html = bare = block = None
+    quoted = inside = shift = 0
+    until, closes = -1, True
 
     def flush():
         if para:
-            spans(b"\n".join(para), found)
+            spans(bytes(para), tally)
             del para[:]
 
     def kept():
@@ -191,8 +190,40 @@ def comments(text):
             live.append((d, n))
         return live
 
-    for line in lines:
+    for at, line in rows(text, 0, len(text)):
+        padded = at <= until
+        if not padded:
+            run = PLAIN.match(line)
+            if block:
+                if run and run.group(1).startswith(block) and not line.strip().strip(b"`~"):
+                    block = None
+            elif run:
+                block = run.group(1)
+            elif closes and line.lstrip().startswith(b"<!--") and b"-->" not in line:
+                close = text.find(b"-->", at + len(line))
+                closes = close >= 0
+                if closes:
+                    until = text.find(b"\n", close)
+                    until = len(text) if until < 0 else until
+                    least = shift = margin(line)[0]
+                    for _, later in rows(text, at + len(line) + 1, until):
+                        if later.strip():
+                            least = min(least, margin(later)[0])
+                            if not least:
+                                break
+                    shift -= least
+        if front:
+            if front == 1 and line.rstrip() == b"---":
+                front = 2
+                continue
+            front = 0 if front == 1 or (front == 2 and not line.strip()) else 3
+            if front:
+                if line.rstrip() in (b"---", b"...") and not (padded and shift):
+                    front = 0
+                continue
         col, rest = margin(line)
+        if padded:
+            col += shift
         marks, origin = [], 0
         while rest.startswith(b">") and len(marks) < NESTING:
             if col - max([n for d, n in offsets if d == len(marks) and n <= col], default=origin) > 3:
@@ -207,10 +238,11 @@ def comments(text):
                 body = rest if raw[1] else line
                 end = body.rfind(b"-->")
                 if end < 0:
-                    note[0].append(body)
+                    feed(raw[0], body)
                     continue
                 if not body[end + 3:].strip():
-                    found.append(note[0] + [body[:end]])
+                    feed(raw[0], body[:end])
+                    done(raw[0], tally)
                 note = None
             elif fence:
                 if depth == raw[1] and col - raw[2] < 4 and rest.startswith(raw[0]) and not rest.strip().strip(raw[0][:1]):
@@ -238,7 +270,7 @@ def comments(text):
             matched = para and len(live) == len(offsets) and depth >= inside
             if col - base >= 4:
                 if para:
-                    para.append(rest)
+                    para += rest + b"\n"
                 else:
                     offsets = live
                 break
@@ -264,10 +296,13 @@ def comments(text):
                 flush()
                 offsets = live
                 end = rest.rfind(b"-->", 4)
+                thread = [0, b"", False]
                 if end < 0:
-                    note = ([rest[4:]], depth, base)
+                    feed(thread, rest[4:])
+                    note = (thread, depth, base)
                 elif not rest[end + 3:].strip():
-                    found.append([rest[4:end]])
+                    feed(thread, rest[4:end])
+                    done(thread, tally)
                 break
             opaque = [ends for start, ends in OPAQUE if start.match(rest)]
             if opaque or BLOCK.match(rest) or (not matched and ALONE.match(rest)):
@@ -279,7 +314,7 @@ def comments(text):
             if HEADING.match(rest):
                 flush()
                 offsets = live
-                spans(rest, found)
+                spans(rest, tally)
                 break
             item = ITEM.match(rest)
             if item and len(live) < NESTING:
@@ -296,29 +331,14 @@ def comments(text):
                     continue
             if not para:
                 offsets, inside = live, depth
-            para.append(rest)
+            para += rest + b"\n"
             break
     flush()
-    return found
+    return None if front == 3 else tally
 
 
 def review(text):
-    pending = total = 0
-    for lines in comments(text):
-        tags = []
-        for line in lines:
-            if not tags and not line.strip():
-                continue
-            tagged = TAG.match(line)
-            tag = tagged.group(1) if tagged else b""
-            if 0 < len(tag) <= 8 and tag not in MARKERS:
-                tags.append(tag)
-            elif not tags:
-                break
-        if tags:
-            total += len(tags)
-            pending += tags[-1] == b"PV"
-    return pending, total
+    return tuple(scan(text, 1) or scan(text, 0))
 
 
 class Cache:
@@ -326,11 +346,11 @@ class Cache:
         self.lock = threading.Lock()
         self.held = {}
 
-    def get(self, key, build):
+    def get(self, key, build, fresh=False):
         with self.lock:
             started = time.monotonic()
             held = self.held.get(key)
-            if held is None or started >= held[0]:
+            if fresh or held is None or started >= held[0]:
                 value = build()
                 ended = time.monotonic()
                 if len(self.held) >= KEPT:
@@ -531,10 +551,12 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return fd
 
-    def entries(self, names, fd):
-        dirs, files = [], []
+    def entries(self, names, fd, limit=None):
+        dirs, files, polled = [], [], None
         with os.scandir(fd) as found:
-            for entry in itertools.islice(found, ENTRIES):
+            for n, entry in enumerate(itertools.islice(found, limit)):
+                if n == ENTRIES:
+                    polled = len(dirs), len(files)
                 name = entry.name
                 if not plain(name):
                     continue
@@ -555,9 +577,11 @@ class Handler(BaseHTTPRequestHandler):
                     dirs.append(name)
                 elif stat.S_ISREG(st.st_mode) and name.lower().endswith(MARKDOWN):
                     files.append((name, st.st_mtime_ns, st.st_size))
-        return sorted(dirs, key=str.lower), sorted(files, key=lambda found: found[0].lower())
+        polled = polled or (len(dirs), len(files))
+        mark = digest((sorted(dirs[:polled[0]]), sorted(files[:polled[1]])))
+        return sorted(dirs, key=str.lower), sorted(files, key=lambda found: found[0].lower()), mark
 
-    def directory(self, names, dirs, files):
+    def directory(self, names, dirs, files, mark):
         title = self.server.mounts[names[0]][0] if len(names) == 1 else names[-1]
         items = [("Parent directory", "../")]
         items += [(name + "/", "./" + quote(os.fsencode(name)) + "/") for name in dirs]
@@ -569,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
             "<h1>{}</h1><ul>{}</ul>".format(html.escape(shown(title)), rows).encode(),
             "html",
             shown(title),
-            ["stamp=" + digest((dirs, files)), "stampfile=/-/stamp/" + quote(os.fsencode("/".join(names)))],
+            ["stamp=" + mark, "stampfile=/-/stamp/" + quote(os.fsencode("/".join(names)))],
         )
 
     def route(self):
@@ -598,12 +622,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Location", path + "/")
                     self.send_header("Content-Length", "0")
                     return self.end_headers()
-                dirs, files = self.server.listings.get(
-                    (names[0], st.st_dev, st.st_ino), lambda: self.entries(names, fd)
-                )
+                key = (names[0], st.st_dev, st.st_ino)
                 if stamped:
-                    return self.stamp(digest((dirs, files)))
-                return self.directory(names, dirs, files)
+                    return self.stamp(self.server.listings.get(key, lambda: self.entries(names, fd, ENTRIES)[2]))
+                dirs, files, mark = self.entries(names, fd)
+                self.server.listings.get(key, lambda: mark, True)
+                return self.directory(names, dirs, files, mark)
             if not stat.S_ISREG(st.st_mode) or path.endswith("/"):
                 return self.fail(HTTPStatus.NOT_FOUND, "Not found")
             mark = "{}-{}".format(st.st_mtime_ns, st.st_size)

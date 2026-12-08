@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -284,6 +285,51 @@ class ServeTest(unittest.TestCase):
         write(path, "# Topic\n\nText.\n\n<!-- PV: why?\n> FABLE: Because.\n-->\n")
         self.stamp("/-/stamp/", home)
         self.assertNotIn("plans/live/topic.md", [row[0] for row in self.rows(self.get("/")[1], "Pending review notes")])
+
+    def test_directory_pages_list_every_entry_while_stamp_polls_stay_bounded(self):
+        names = ["a.md", "b.md", "c.md", "d.md", "e.md"]
+        for name in names:
+            write(os.path.join(self.plans, "many", name), "# Entry\n")
+        read = []
+
+        class Counted:
+            def __init__(self, found):
+                self.found = found
+
+            def __enter__(self):
+                self.found.__enter__()
+                return self
+
+            def __exit__(self, *failure):
+                return self.found.__exit__(*failure)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                entry = next(self.found)
+                read.append(entry.name)
+                return entry
+
+        scandir = os.scandir
+        with mock.patch.multiple(serve, ENTRIES=3, REFRESH=0, LOAD=0):
+            body = self.get("/plans/many/")[1]
+            with mock.patch.object(serve.os, "scandir", lambda fd: Counted(scandir(fd))):
+                mark = self.stamp("/-/stamp/plans/many")
+        self.assertEqual(re.findall(r'<li><a href="\./([^"]*)"', body), names)
+        self.assertEqual(len(read), 3)
+        self.assertIn('var current = "{}";'.format(mark), body)
+
+    def test_note_scan_memory_stays_near_the_input_size(self):
+        text = b"text\n" + b" " * 100000 + b"<!-- PV: why?\n" + b"> FABLE: because\n" * 5000 + b"-->\n"
+        tracemalloc.start()
+        try:
+            counts = serve.review(text)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(counts, (0, 5001))
+        self.assertLess(peak, 4 * len(text))
 
     def test_rejects_requests_outside_the_mounts(self):
         cross = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors"}
