@@ -16,11 +16,10 @@ and sample document. The render and export commands are in `init.lua`.
   page numbers and PDF bookmarks were verified with Chrome 157. Other
   supported Chromium browsers may export a PDF, but their bookmark behavior
   has not been verified.
-- Clone the `overhaul` branch of [Mentat](https://github.com/vpetro/mentat)
-  to `~/code/petro/mentat` and follow that branch's setup instructions.
-  Its default `main` branch does not contain the current implementation.
-  This configuration requires Mentat before registering the Markdown
-  preview commands; a missing clone stops startup.
+- Clone [Mentat](https://github.com/vpetro/mentat) (`main`) to
+  `~/code/petro/mentat` and follow its setup instructions. This
+  configuration requires Mentat before registering the Markdown preview
+  commands; a missing clone stops startup.
 - Allow network access for the first plugin installation and install the
   compiler/build prerequisites required by those plugins. Once installed,
   the Markdown preview itself works offline.
